@@ -1,0 +1,33 @@
+[target.'cfg(target_os = "linux")']
+rustflags = [
+    "-C",
+    "relocation-model=pic",
+    "-C",
+    "link-arg=-Wl,-z,relro,-z,now",
+    "-C",
+    "link-arg=-Wl,-z,noexecstack",
+]
+
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = [
+    "-C",
+    "control-flow-guard",
+    "-C",
+    "link-arg=/DYNAMICBASE",
+    "-C",
+    "link-arg=/NXCOMPAT",
+    "-C",
+    "link-arg=/HIGHENTROPYVA",
+    "-C",
+    "link-arg=/GUARD:CF",
+]
+
+[target.'cfg(all(target_os = "windows", target_env = "gnu"))']
+rustflags = [
+    "-C",
+    "link-arg=-Wl,--dynamicbase",
+    "-C",
+    "link-arg=-Wl,--nxcompat",
+    "-C",
+    "link-arg=-Wl,--high-entropy-va",
+]
