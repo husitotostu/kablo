@@ -203,7 +203,7 @@ prepare_service_and_polkit_check() {
     fi
 
     if [[ "${EUID}" -eq 0 || -n "${SSH_CONNECTION:-}" ]]; then
-        record_result "SKIP" "Polkit passwordless start/stop" "yerel masaüstü oturumunda çalıştırın"
+        record_result "SKIP" "Polkit passwordless start/stop" "run in a local desktop session"
         if [[ "${was_active}" -eq 0 && "${EUID}" -eq 0 ]]; then
             if systemctl start kablo.service >/dev/null 2>&1; then
                 STARTED_FOR_VERIFY=1
