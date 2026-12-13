@@ -8,11 +8,9 @@ if "%CMD%"=="" set "CMD=fast"
 if /i "%CMD%"=="help" goto :usage
 if /i "%CMD%"=="-h" goto :usage
 if /i "%CMD%"=="--help" goto :usage
-if /i "%CMD%"=="clean" (
-    if exist release\windows rmdir /s /q release\windows
-    echo Cleaned release\windows
-    exit /b 0
-)
+if /i "%CMD%"=="clean" goto :cmd_clean
+
+if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 where cargo >nul 2>&1
 if errorlevel 1 (
@@ -20,20 +18,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if /i "%CMD%"=="dev" (
-    cargo build --locked --workspace
-    exit /b %errorlevel%
-)
-if /i "%CMD%"=="test" (
-    cargo test --locked --workspace
-    exit /b %errorlevel%
-)
-if /i "%CMD%"=="check" (
-    cargo fmt --check
-    if errorlevel 1 exit /b %errorlevel%
-    cargo clippy --locked --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::indexing_slicing
-    exit /b %errorlevel%
-)
+if /i "%CMD%"=="dev" goto :cmd_dev
+if /i "%CMD%"=="test" goto :cmd_test
+if /i "%CMD%"=="check" goto :cmd_check
 
 set "PROFILE=release-fast"
 if /i "%CMD%"=="release" set "PROFILE=release"
@@ -80,6 +67,26 @@ if errorlevel 1 exit /b 1
 
 echo Built Windows (%PROFILE%) in release\windows\ (setup.bat + uninstall.bat)
 exit /b 0
+
+:cmd_clean
+if exist release\windows rmdir /s /q release\windows
+if errorlevel 1 exit /b 1
+echo Cleaned release\windows
+exit /b 0
+
+:cmd_dev
+cargo build --locked --workspace
+exit /b %errorlevel%
+
+:cmd_test
+cargo test --locked --workspace
+exit /b %errorlevel%
+
+:cmd_check
+cargo fmt --check
+if errorlevel 1 exit /b %errorlevel%
+cargo clippy --locked --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::indexing_slicing
+exit /b %errorlevel%
 
 :usage
 echo Usage: build.bat [command]
