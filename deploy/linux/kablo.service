@@ -1,0 +1,46 @@
+[Unit]
+Description=Kablo Host-Only P2P Virtual LAN Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kablo
+Group=kablo
+UMask=0077
+RuntimeDirectory=kablo
+RuntimeDirectoryMode=0750
+StateDirectory=kablo
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/kablo-daemon --state-dir /var/lib/kablo --socket /run/kablo/control.sock --gui-socket /run/kablo/gui.sock
+Restart=on-failure
+RestartSec=2s
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @reboot @swap @clock @cpu-emulation @debug @obsolete
+SystemCallFilter=capset
+SystemCallErrorNumber=EPERM
+
+# Intentionally omits [Install]: kablo.service is started on demand by kablo-gui.

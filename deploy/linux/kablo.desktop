@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Kablo
+Comment=Host-only P2P virtual LAN for local multiplayer gaming
+Exec=/usr/local/bin/kablo-gui
+Icon=kablo
+Terminal=false
+Categories=Network;
+StartupNotify=true
