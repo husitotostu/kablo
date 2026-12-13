@@ -1,0 +1,12 @@
+/target/
+/dist/
+/release/
+/deploy/linux/bin/
+/.claude/
+/.agents/
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+*.orig
+*.tmp
