@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+NATIVE_BUILD="${NATIVE:-0}"
+
+if [[ "${1:-}" == "--native" ]]; then
+    NATIVE_BUILD=1
+    shift
+fi
+
+cmd="${1:-linux}"
+shift || true
+
+if [[ "${1:-}" == "--native" ]]; then
+    NATIVE_BUILD=1
+    shift
+fi
+
+if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${cmd}" != "uninstall" ]]; then
+    echo "Do not run ./build with sudo — run ./build (or ./build install) as your normal user." >&2
+    echo "Only './build uninstall' may be run with sudo." >&2
+    exit 1
+fi
+
+if [[ -f "${HOME}/.cargo/env" ]]; then
+    # shellcheck source=/dev/null
+    source "${HOME}/.cargo/env"
+fi
+export PATH="${HOME}/.cargo/bin:${PATH}"
+cd "${ROOT}"
+
+# Raise soft open-file limit when below 16384 (zigbuild links 1800+ .o files in release-fast).
+if cur_nofile="$(ulimit -Sn 2>/dev/null)" && [[ "${cur_nofile}" != "unlimited" ]] && (( cur_nofile < 16384 )); then
+    hard_nofile="$(ulimit -Hn 2>/dev/null || echo 16384)"
+    if [[ "${hard_nofile}" == "unlimited" ]] || (( hard_nofile >= 16384 )); then
+        ulimit -Sn 16384 2>/dev/null || true
+    else
+        ulimit -Sn "${hard_nofile}" 2>/dev/null || true
+    fi
+fi
+
+PROFILE="${PROFILE:-release-fast}"
+WIN_TARGET="x86_64-pc-windows-gnu"
+STRICT_CLIPPY_FLAGS=(
+    -D warnings
+    -W clippy::unwrap_used
+    -W clippy::expect_used
+    -W clippy::panic
+    -W clippy::indexing_slicing
+)
+
+require_cargo() {
+    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+        echo "Rust/Cargo not found. Install Rust (>= 1.85) via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+        exit 1
+    fi
+}
+
+cargo_profile_args() {
+    case "${PROFILE}" in
+        dev|debug) ;;
+        release)   printf '%s\n' "--release" ;;
+        *)         printf '%s\n' "--profile" "${PROFILE}" ;;
+    esac
+}
+
+cargo_profile_subdir() {
+    case "${PROFILE}" in
+        dev|debug) printf '%s\n' "debug" ;;
+        *)         printf '%s\n' "${PROFILE}" ;;
+    esac
+}
+
+has_zigbuild() {
+    command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1
+}
+
+has_mingw_windows_target() {
+    command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
+        && command -v rustup >/dev/null 2>&1 \
+        && rustup target list --installed | grep -qx "${WIN_TARGET}"
+}
+
+build_linux() {
+    require_cargo
+    for file in deploy/linux/install.sh deploy/linux/uninstall.sh deploy/linux/verify.sh deploy/linux/kablo.service deploy/linux/kablo.desktop deploy/linux/kablo.png; do
+        if [[ ! -f "${file}" ]]; then
+            echo "Missing Linux packaging asset: ${file}" >&2
+            return 1
+        fi
+    done
+    local -a flag=()
+    mapfile -t flag < <(cargo_profile_args)
+    local subdir
+    subdir="$(cargo_profile_subdir)"
+    local bin_dir=""
+    if [[ "${NATIVE_BUILD}" -eq 0 && "$(uname -m)" == "x86_64" ]] && has_zigbuild; then
+        cargo zigbuild "${flag[@]}" --locked --workspace --target x86_64-unknown-linux-gnu.2.31
+        bin_dir="target/x86_64-unknown-linux-gnu/${subdir}"
+    else
+        cargo build "${flag[@]}" --locked --workspace
+        bin_dir="target/${subdir}"
+    fi
+    for file in kablo kablo-daemon kablo-gui; do
+        if [[ ! -x "${bin_dir}/${file}" ]]; then
+            echo "Build output missing: ${bin_dir}/${file}" >&2
+            return 1
+        fi
+    done
+    rm -rf release/linux
+    mkdir -p release/linux
+    cp -f "${bin_dir}/kablo" "${bin_dir}/kablo-daemon" "${bin_dir}/kablo-gui" release/linux/
+    cp -f deploy/linux/install.sh release/linux/setup.sh
+    cp -f deploy/linux/uninstall.sh release/linux/uninstall.sh
+    cp -f deploy/linux/verify.sh release/linux/verify.sh
+    cp -f deploy/linux/kablo.service deploy/linux/kablo.desktop deploy/linux/kablo.png release/linux/
+    chmod +x release/linux/setup.sh release/linux/uninstall.sh release/linux/verify.sh
+    echo "Built Linux (${PROFILE}) in release/linux/ (setup.sh + uninstall.sh + verify.sh)"
+}
+
+build_windows() {
+    require_cargo
+    for file in deploy/windows/install.bat deploy/windows/uninstall.bat deploy/windows/install.ps1 deploy/windows/uninstall.ps1 deploy/windows/kablo.ico; do
+        if [[ ! -f "${file}" ]]; then
+            echo "Missing Windows packaging asset: ${file}" >&2
+            return 1
+        fi
+    done
+    local -a flag=()
+    mapfile -t flag < <(cargo_profile_args)
+    local subdir
+    subdir="$(cargo_profile_subdir)"
+    if has_zigbuild; then
+        cargo zigbuild "${flag[@]}" --locked --target "${WIN_TARGET}" --workspace
+    elif has_mingw_windows_target; then
+        cargo build "${flag[@]}" --locked --target "${WIN_TARGET}" --workspace
+    else
+        cat >&2 <<EOF
+Windows cross-build requires either:
+  1. cargo-zigbuild + zig:
+       rustup target add ${WIN_TARGET}
+       cargo install cargo-zigbuild
+       (and install zig from your distro package manager)
+  2. Or mingw-w64:
+       rustup target add ${WIN_TARGET}
+       (and install mingw-w64 / x86_64-w64-mingw32-gcc)
+Run './build doctor' to inspect installed prerequisites.
+EOF
+        return 1
+    fi
+    for file in kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe; do
+        if [[ ! -f "target/${WIN_TARGET}/${subdir}/${file}" ]]; then
+            echo "Build output missing: target/${WIN_TARGET}/${subdir}/${file}" >&2
+            return 1
+        fi
+    done
+    rm -rf release/windows
+    mkdir -p release/windows
+    cp -f \
+        "target/${WIN_TARGET}/${subdir}/kablo.exe" \
+        "target/${WIN_TARGET}/${subdir}/kablo-daemon.exe" \
+        "target/${WIN_TARGET}/${subdir}/kablo-gui.exe" \
+        "target/${WIN_TARGET}/${subdir}/kablo-service.exe" \
+        release/windows/
+    cp -f deploy/windows/install.bat release/windows/setup.bat
+    cp -f deploy/windows/uninstall.bat release/windows/uninstall.bat
+    cp -f deploy/windows/install.ps1 deploy/windows/uninstall.ps1 deploy/windows/kablo.ico release/windows/
+    echo "Built Windows (${PROFILE}) in release/windows/ (setup.bat + uninstall.bat)"
+}
+
+run_doctor() {
+    local ok=1
+    echo "=== Kablo Build Environment Check ==="
+    if command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+        echo "[OK]   rustc: $(rustc --version)"
+        echo "[OK]   cargo: $(cargo --version)"
+    else
+        echo "[MISS] rustc/cargo (need >= 1.85): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        ok=0
+    fi
+    if command -v cc >/dev/null 2>&1; then
+        echo "[OK]   C linker: $(command -v cc)"
+    else
+        echo "[MISS] C compiler/linker (cc) — install build-essential / base-devel"
+        ok=0
+    fi
+    if command -v pkg-config >/dev/null 2>&1; then
+        local missing_libs=()
+        for lib in x11 xkbcommon gl dbus-1; do
+            if ! pkg-config --exists "${lib}" 2>/dev/null; then
+                missing_libs+=("${lib}")
+            fi
+        done
+        if [[ "${#missing_libs[@]}" -eq 0 ]]; then
+            echo "[OK]   Linux GUI pkg-config libraries (x11, xkbcommon, gl, dbus-1)"
+        else
+            echo "[WARN] Missing pkg-config libs: ${missing_libs[*]}"
+            echo "       Debian/Ubuntu: sudo apt install build-essential pkg-config libx11-dev libxkbcommon-dev libgl1-mesa-dev libdbus-1-dev"
+            echo "       Arch Linux:    sudo pacman -S base-devel pkgconf libx11 libxkbcommon mesa dbus"
+        fi
+    else
+        echo "[WARN] pkg-config not found (may be needed for Linux GUI builds)"
+    fi
+    if has_zigbuild; then
+        echo "[OK]   Portable Linux (glibc 2.31) & Windows cross-build: cargo-zigbuild + zig"
+    elif has_mingw_windows_target; then
+        echo "[OK]   Windows cross-build: mingw-w64 + ${WIN_TARGET}"
+    else
+        echo "[OPT]  Windows cross-build not configured (install cargo-zigbuild + zig or mingw-w64 + 'rustup target add ${WIN_TARGET}')"
+    fi
+    if [[ "${ok}" -ne 1 ]]; then
+        exit 1
+    fi
+}
+
+case "${cmd}" in
+    linux)      build_linux ;;
+    dev)        require_cargo; cargo build --locked --workspace "$@" ;;
+    windows)    build_windows ;;
+    all)        build_linux; build_windows ;;
+    release)
+        PROFILE=release
+        target_sel="${1:-auto}"
+        case "${target_sel}" in
+            linux)   build_linux ;;
+            windows) build_windows ;;
+            all)     build_linux; build_windows ;;
+            auto)
+                build_linux
+                if has_zigbuild || has_mingw_windows_target; then
+                    build_windows
+                else
+                    echo "Skipped Windows release (no cross-toolchain installed; run './build doctor' for setup)."
+                fi
+                ;;
+            *)
+                echo "Unknown release target: ${target_sel} (expected linux, windows, or all)" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    install)    build_linux; exec sudo ./release/linux/setup.sh ;;
+    uninstall)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+            exec ./deploy/linux/uninstall.sh "$@"
+        fi
+        if [[ "${EUID}" -eq 0 ]]; then
+            exec ./deploy/linux/uninstall.sh "$@"
+        else
+            exec sudo ./deploy/linux/uninstall.sh "$@"
+        fi
+        ;;
+    package)    exec ./deploy/linux/package.sh "$@" ;;
+    test)       require_cargo; exec cargo test --locked --workspace "$@" ;;
+    check)
+        require_cargo
+        cargo fmt --check
+        cargo clippy --locked --workspace --all-targets -- "${STRICT_CLIPPY_FLAGS[@]}"
+        if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx "${WIN_TARGET}"; then
+            cargo clippy --locked --target "${WIN_TARGET}" --workspace --all-targets -- "${STRICT_CLIPPY_FLAGS[@]}"
+        fi
+        ;;
+    doctor)     run_doctor ;;
+    logs)       exec journalctl -u kablo.service -n 80 -f --no-pager "$@" ;;
+    clean)      rm -rf release dist ;;
+    -h|--help|help)
+        cat <<'EOF'
+Usage: ./build [--native] [command]
+  ./build                  Build Linux (fast release-fast) into release/linux/
+  ./build --native         Build Linux with host cargo even when zigbuild is installed
+  ./build dev              Fast unoptimized debug build (cargo build --workspace)
+  ./build windows          Cross-compile Windows into release/windows/
+  ./build all              Build both Linux and Windows (release-fast) into release/
+  ./build release [target] Full fat-LTO build (target: linux | windows | all; default: available)
+  ./build install          Build Linux and run sudo ./release/linux/setup.sh
+  ./build uninstall [--purge]
+                           Uninstall Kablo from Linux (--purge removes state + user/group)
+  ./build package [--container]
+                           Build self-verifying Linux .run bundle in dist/
+  ./build test [args...]   Run workspace tests (cargo test --locked --workspace)
+  ./build check            Run rustfmt + strict Linux & Windows clippy (--all-targets)
+  ./build doctor           Check Rust toolchain, GUI libs, and cross-compile prerequisites
+  ./build logs             Follow kablo.service logs
+  ./build clean            Remove release/ and dist/
+EOF
+        ;;
+    *)
+        echo "Unknown command: ${cmd} (run ./build --help)" >&2
+        exit 1
+        ;;
+esac
