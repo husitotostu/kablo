@@ -12,7 +12,8 @@ use windows_sys::Win32::System::Services::{
     OpenServiceW, QueryServiceStatusEx, SetServiceObjectSecurity, StartServiceW,
     SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
     SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS,
-    SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 
 const SERVICE_NAME: &str = "KabloService";
@@ -110,6 +111,12 @@ pub fn stop_service() -> io::Result<u32> {
         }
     }
     query_service_state(service.0)
+}
+
+pub fn is_service_stopped() -> bool {
+    open_service(SERVICE_QUERY_STATUS)
+        .and_then(|service| query_service_state(service.0))
+        .is_ok_and(|state| state == SERVICE_STOPPED)
 }
 
 fn open_service(access: u32) -> io::Result<ServiceHandle> {

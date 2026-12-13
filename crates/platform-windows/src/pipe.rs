@@ -365,18 +365,24 @@ pub fn connect_local_pipe(name: &str) -> io::Result<TimeoutPipeStream> {
     Ok(TimeoutPipeStream::from_raw(handle, DEFAULT_PIPE_TIMEOUT))
 }
 
-pub fn is_local_pipe_available(name: &str) -> bool {
+pub fn probe_local_pipe(name: &str) -> io::Result<bool> {
     if !is_approved_pipe_name(name) {
-        return false;
+        return Ok(false);
     }
     let wide_name = wide_string(name);
-    let Ok(handle) = open_client_pipe_once(&wide_name) else {
-        return false;
+    let handle = match open_client_pipe_once(&wide_name) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+        Err(_) => return Ok(false),
     };
-    let ok = verify_handle_owner_is_privileged(handle).is_ok();
+    let owner = verify_handle_owner_is_privileged(handle);
     // SAFETY: handle was just opened by open_client_pipe_once and is not transferred.
     let _ = unsafe { close_pipe(handle) };
-    ok
+    owner.map(|()| true)
+}
+
+pub fn is_local_pipe_available(name: &str) -> bool {
+    probe_local_pipe(name).unwrap_or(false)
 }
 
 /// # Safety

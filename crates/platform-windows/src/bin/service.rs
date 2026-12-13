@@ -1,3 +1,5 @@
+#![forbid(unsafe_op_in_unsafe_fn)]
+
 #[cfg(windows)]
 mod windows_service {
     use std::ffi::c_void;

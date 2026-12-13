@@ -79,12 +79,21 @@ impl Lang {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn ipc_permission_denied(self) -> &'static str {
-        self.pick(
-            "Permission denied on /run/kablo/gui.sock — please log out and log back in so 'kablo' group membership takes effect.",
-            "/run/kablo/gui.sock erişimi reddedildi — 'kablo' grubunun aktif olması için oturumu kapatıp tekrar açın.",
-        )
+        #[cfg(target_os = "linux")]
+        {
+            self.pick(
+                "Permission denied on /run/kablo/gui.sock — please log out and log back in so 'kablo' group membership takes effect.",
+                "/run/kablo/gui.sock erişimi reddedildi — 'kablo' grubunun aktif olması için oturumu kapatıp tekrar açın.",
+            )
+        }
+        #[cfg(windows)]
+        {
+            self.pick(
+                "Access denied to Kablo Named Pipe — re-run setup.bat from this Windows user account so permissions match your user.",
+                "Kablo Named Pipe erişimi reddedildi — izinlerin bu kullanıcıya tanımlanması için setup.bat dosyasını bu Windows hesabından tekrar çalıştırın.",
+            )
+        }
     }
 
     pub(crate) fn relogin_banner_title(self) -> &'static str {
@@ -108,12 +117,21 @@ impl Lang {
         )
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn service_failed_after_start(self) -> &'static str {
-        self.pick(
-            "kablo.service failed right after starting; run `kablo logs` to inspect the error",
-            "kablo.service başlatıldıktan hemen sonra durdu; hata ayrıntısı için `kablo logs` komutunu çalıştırın",
-        )
+        #[cfg(target_os = "linux")]
+        {
+            self.pick(
+                "kablo.service failed right after starting; run `kablo logs` to inspect the error",
+                "kablo.service başlatıldıktan hemen sonra durdu; hata ayrıntısı için `kablo logs` komutunu çalıştırın",
+            )
+        }
+        #[cfg(windows)]
+        {
+            self.pick(
+                "KabloService stopped right after starting; check %ProgramData%\\Kablo\\logs\\daemon.log or run `kablo logs --once`",
+                "KabloService başlatıldıktan hemen sonra durdu; %ProgramData%\\Kablo\\logs\\daemon.log dosyasını veya `kablo logs --once` çıktısını kontrol edin",
+            )
+        }
     }
 
     pub(crate) fn fmt_active_room(self, room: &str) -> String {

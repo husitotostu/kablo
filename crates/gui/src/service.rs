@@ -23,7 +23,6 @@ const DAEMON_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 enum EndpointProbe {
     Ready,
     NotReady,
-    #[cfg(target_os = "linux")]
     PermissionDenied,
 }
 
@@ -47,11 +46,11 @@ pub(crate) fn wait_for_socket_ready(
     poll_interval: Duration,
     lang: Lang,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     loop {
         match probe_endpoint(socket_path) {
             EndpointProbe::Ready => return Ok(()),
-            #[cfg(target_os = "linux")]
             EndpointProbe::PermissionDenied => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -62,6 +61,13 @@ pub(crate) fn wait_for_socket_ready(
         }
         #[cfg(target_os = "linux")]
         if socket_path == Path::new(DEFAULT_SOCKET) && is_systemd_service_failed() {
+            return Err(io::Error::other(lang.service_failed_after_start()));
+        }
+        #[cfg(windows)]
+        if socket_path == Path::new(DEFAULT_SOCKET)
+            && started.elapsed() >= Duration::from_secs(1)
+            && kablo_platform_windows::is_service_stopped()
+        {
             return Err(io::Error::other(lang.service_failed_after_start()));
         }
         if Instant::now() >= deadline {
@@ -116,8 +122,15 @@ fn ensure_service_available(socket_path: &Path, lang: Lang) -> io::Result<()> {
 
 #[cfg(windows)]
 fn ensure_service_available(socket_path: &Path, lang: Lang) -> io::Result<()> {
-    if probe_endpoint(socket_path) == EndpointProbe::Ready {
-        return Ok(());
+    match probe_endpoint(socket_path) {
+        EndpointProbe::Ready => return Ok(()),
+        EndpointProbe::PermissionDenied => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                lang.ipc_permission_denied(),
+            ));
+        }
+        EndpointProbe::NotReady => {}
     }
     kablo_platform_windows::start_service()?;
     wait_for_socket_ready(socket_path, SOCKET_WAIT_TIMEOUT, SOCKET_POLL_INTERVAL, lang)
@@ -153,10 +166,13 @@ fn probe_endpoint(socket_path: &Path) -> EndpointProbe {
     let Some(name) = socket_path.to_str() else {
         return EndpointProbe::NotReady;
     };
-    if kablo_platform_windows::is_local_pipe_available(name) {
-        EndpointProbe::Ready
-    } else {
-        EndpointProbe::NotReady
+    match kablo_platform_windows::probe_local_pipe(name) {
+        Ok(true) => EndpointProbe::Ready,
+        Ok(false) => EndpointProbe::NotReady,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            EndpointProbe::PermissionDenied
+        }
+        Err(_) => EndpointProbe::NotReady,
     }
 }
 

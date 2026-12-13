@@ -126,13 +126,13 @@ pub use net_config::configure_adapter;
 #[cfg(windows)]
 pub use pipe::{
     accept_local_pipe, close_pipe, connect_local_pipe, create_local_pipe,
-    create_local_pipe_instance, is_local_pipe_available, pipe_flags_reject_remote, PipeListener,
-    TimeoutPipeStream,
+    create_local_pipe_instance, is_local_pipe_available, pipe_flags_reject_remote,
+    probe_local_pipe, PipeListener, TimeoutPipeStream,
 };
 #[cfg(windows)]
 pub use security::{secure_program_data_directory, secure_state_directory};
 #[cfg(windows)]
-pub use service_ctl::{install_service, start_service, stop_service};
+pub use service_ctl::{install_service, is_service_stopped, start_service, stop_service};
 #[cfg(windows)]
 pub use wintun::{
     load_verified_wintun, open_or_create_adapter, WintunAdapter, WintunPacketWriter, WintunSession,

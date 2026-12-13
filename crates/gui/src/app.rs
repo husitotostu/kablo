@@ -170,7 +170,8 @@ impl KabloApp {
                 }
                 Ok(Err(error)) => {
                     self.startup_receiver = None;
-                    if error.kind() == io::ErrorKind::PermissionDenied {
+                    if cfg!(target_os = "linux") && error.kind() == io::ErrorKind::PermissionDenied
+                    {
                         self.needs_relogin = true;
                         self.error = None;
                     } else {
@@ -180,14 +181,11 @@ impl KabloApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.startup_receiver = None;
-                    self.error = Some(
-                        self.lang
-                            .pick(
-                                "Kablo service startup task ended unexpectedly.",
-                                "Kablo servisi başlatma işlemi sonlandı.",
-                            )
-                            .to_string(),
+                    let msg = self.lang.pick(
+                        "Kablo service startup task ended unexpectedly.",
+                        "Kablo servisi başlatma işlemi sonlandı.",
                     );
+                    self.error = Some(msg.to_string());
                     startup_finished = true;
                 }
                 Err(TryRecvError::Empty) => {}
