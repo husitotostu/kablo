@@ -90,5 +90,21 @@ systemctl daemon-reload
 
 echo "Kablo installed. kablo.service is on-demand and not enabled at boot."
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    echo "User '${SUDO_USER}' was added to the 'kablo' group; log out and back in for group membership to take effect."
+    if [[ -t 1 ]]; then
+        c_warn='\033[1;33m'
+        c_bold='\033[1m'
+        c_reset='\033[0m'
+    else
+        c_warn=''
+        c_bold=''
+        c_reset=''
+    fi
+    printf '\n%b========================================================================%b\n' "${c_warn}" "${c_reset}"
+    printf '%b  [!] ACTION REQUIRED: LOG OUT AND LOG BACK IN  /  OTURUMU KAPATIP ACIN%b\n' "${c_warn}" "${c_reset}"
+    printf '%b========================================================================%b\n' "${c_warn}" "${c_reset}"
+    printf '%b  User '\''%s'\'' was added to the '\''kablo'\'' group.%b\n' "${c_bold}" "${SUDO_USER}" "${c_reset}"
+    printf '  You MUST log out and log back in (or reboot) before opening Kablo,\n'
+    printf '  otherwise the GUI cannot access /run/kablo/gui.sock.\n'
+    printf '  (Quick test without logging out: sg kablo -c kablo-gui)\n'
+    printf '%b========================================================================%b\n\n' "${c_warn}" "${c_reset}"
 fi
