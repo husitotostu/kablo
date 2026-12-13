@@ -10,15 +10,16 @@ const COPY_FEEDBACK_TTL: Duration = Duration::from_secs(5);
 
 impl KabloApp {
     pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
         ui.horizontal_wrapped(|ui| {
             let status = self.status.as_ref();
             let connected = status.is_some();
             ui.label(if connected {
-                "Servis: Çalışıyor"
+                lang.pick("Service: Running", "Servis: Çalışıyor")
             } else if self.startup_receiver.is_some() {
-                "Servis: Başlatılıyor…"
+                lang.pick("Service: Starting…", "Servis: Başlatılıyor…")
             } else {
-                "Servis: Bağlı değil"
+                lang.pick("Service: Disconnected", "Servis: Bağlı değil")
             });
             ui.separator();
             let local_identity = status.map_or_else(
@@ -31,36 +32,44 @@ impl KabloApp {
                     )
                 },
             );
-            ui.label(format!("Sanal IP: {local_identity}"));
+            ui.label(lang.fmt_virtual_ip(&local_identity));
             if let Some(ip) = status.map(|value| value.local_ip.as_str()) {
-                if ui.button("IP Kopyala").clicked() {
+                if ui.button(lang.pick("Copy IP", "IP Kopyala")).clicked() {
                     ctx.copy_text(ip.to_string());
                 }
             }
             ui.separator();
             let fingerprint = status.map_or("—", |value| value.fingerprint.as_str());
             let short_fp = format_short_fingerprint(fingerprint);
-            ui.label(format!("Parmak izi: {short_fp}"))
+            ui.label(lang.fmt_fingerprint(&short_fp))
                 .on_hover_text(fingerprint);
-            if ui.button("Kopyala").clicked() && connected {
+            if ui.button(lang.pick("Copy", "Kopyala")).clicked() && connected {
                 ctx.copy_text(fingerprint.to_string());
             }
-            if ui.button("Çıkış").clicked() {
+            if ui
+                .button(lang.switch_button_label())
+                .on_hover_text(lang.switch_button_tooltip())
+                .clicked()
+            {
+                self.lang = self.lang.toggle();
+            }
+            if ui.button(lang.pick("Exit", "Çıkış")).clicked() {
                 self.request_exit(ctx);
             }
         });
     }
 
     pub(crate) fn room_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Oda");
+        let lang = self.lang;
+        ui.heading(lang.pick("Room", "Oda"));
         ui.horizontal(|ui| {
-            ui.label("Oda adı");
+            ui.label(lang.pick("Room name", "Oda adı"));
             if ui.text_edit_singleline(&mut self.room_name).changed() {
                 self.room_copy_status = None;
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Parola");
+            ui.label(lang.pick("Password", "Parola"));
             let edit = egui::TextEdit::singleline(&mut *self.password)
                 .password(!self.show_password)
                 .desired_width(240.0);
@@ -70,9 +79,9 @@ impl KabloApp {
             if ui
                 .button(if self.show_password { "🙈" } else { "👁" })
                 .on_hover_text(if self.show_password {
-                    "Parolayı gizle"
+                    lang.pick("Hide password", "Parolayı gizle")
                 } else {
-                    "Parolayı göster"
+                    lang.pick("Show password", "Parolayı göster")
                 })
                 .clicked()
             {
@@ -80,7 +89,10 @@ impl KabloApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Doğrudan Eş IP:Port (Gelişmiş)");
+            ui.label(lang.pick(
+                "Direct Peer IP:Port (Advanced)",
+                "Doğrudan Eş IP:Port (Gelişmiş)",
+            ));
             ui.text_edit_singleline(&mut self.direct_peer);
         });
         let active_room = self
@@ -99,25 +111,31 @@ impl KabloApp {
         .is_some();
         ui.horizontal(|ui| {
             if joined {
-                if ui.button("Odadan Ayrıl").clicked() {
+                if ui.button(lang.pick("Leave Room", "Odadan Ayrıl")).clicked() {
                     self.leave_room();
                 }
             } else {
                 if ui
-                    .add_enabled(daemon_ready, egui::Button::new("Oda Oluştur"))
+                    .add_enabled(
+                        daemon_ready,
+                        egui::Button::new(lang.pick("Create Room", "Oda Oluştur")),
+                    )
                     .clicked()
                 {
                     self.join_room();
                 }
                 if ui
-                    .add_enabled(daemon_ready, egui::Button::new("Odaya Katıl"))
+                    .add_enabled(
+                        daemon_ready,
+                        egui::Button::new(lang.pick("Join Room", "Odaya Katıl")),
+                    )
                     .clicked()
                 {
                     self.join_room();
                 }
             }
             if ui
-                .add_enabled(can_copy, egui::Button::new("Kopyala"))
+                .add_enabled(can_copy, egui::Button::new(lang.pick("Copy", "Kopyala")))
                 .clicked()
             {
                 let active_room = self
@@ -130,11 +148,15 @@ impl KabloApp {
                     &self.room_name,
                     &self.password,
                 ) {
-                    let payload = room_details_for_clipboard(&room_name, password);
+                    let payload = room_details_for_clipboard(&room_name, password, lang);
                     ui.ctx().copy_text(payload.as_str().to_owned());
                     drop(payload);
                     self.room_copy_status = Some((
-                        "Oda bilgileri panoya kopyalandı.".to_string(),
+                        lang.pick(
+                            "Room credentials copied to clipboard.",
+                            "Oda bilgileri panoya kopyalandı.",
+                        )
+                        .to_string(),
                         Instant::now() + COPY_FEEDBACK_TTL,
                     ));
                 }
@@ -149,32 +171,40 @@ impl KabloApp {
         }
         if !joined && !daemon_ready {
             ui.label(if self.startup_receiver.is_some() {
-                "Servis başlatılıyor, lütfen bekleyin…"
+                lang.pick(
+                    "Starting service, please wait…",
+                    "Servis başlatılıyor, lütfen bekleyin…",
+                )
             } else {
-                "Daemon bağlantısı bekleniyor."
+                lang.pick(
+                    "Waiting for daemon connection.",
+                    "Daemon bağlantısı bekleniyor.",
+                )
             });
         } else if !joined && !can_join {
-            ui.label(
+            ui.label(lang.pick(
+                "Enter a room name and a password of at least 12 characters to create or join a room.",
                 "Oda oluşturmak veya katılmak için oda adını girin ve en az 12 karakterli parola kullanın.",
-            );
+            ));
         }
         if let Some(room) = self
             .status
             .as_ref()
             .and_then(|status| status.room_name.as_deref())
         {
-            ui.label(format!("Aktif oda: {room}"));
+            ui.label(lang.fmt_active_room(room));
         }
     }
 
     pub(crate) fn peers_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Eşler");
+        let lang = self.lang;
+        ui.heading(lang.pick("Peers", "Eşler"));
         let peers = match self.status.as_ref() {
             Some(status) => status.peers.clone(),
             None => Vec::new(),
         };
         if peers.is_empty() {
-            ui.label("Henüz eş bulunamadı.");
+            ui.label(lang.pick("No peers discovered yet.", "Henüz eş bulunamadı."));
         }
         for peer in peers {
             ui.group(|ui| {
@@ -185,24 +215,37 @@ impl KabloApp {
                         peer.os.as_deref(),
                     );
                     ui.strong(identity);
-                    if ui.small_button("IP Kopyala").clicked() {
+                    if ui
+                        .small_button(lang.pick("Copy IP", "IP Kopyala"))
+                        .clicked()
+                    {
                         ui.ctx().copy_text(peer.virtual_ip.clone());
                     }
-                    let (state_text, state_color) = peer_state_badge(&peer.state);
+                    let (state_text, state_color) = peer_state_badge(&peer.state, lang);
                     ui.colored_label(state_color, state_text);
                     if let Some(rtt_ms) = peer.rtt_ms {
                         let (rtt_text, rtt_color) = rtt_badge(rtt_ms);
                         ui.colored_label(rtt_color, rtt_text);
                     }
-                    if peer.trust != "trusted" && ui.button("Güven (Onayla)").clicked() {
+                    if peer.trust != "trusted"
+                        && ui
+                            .button(lang.pick("Trust (Approve)", "Güven (Onayla)"))
+                            .clicked()
+                    {
                         self.peer_actions(&peer, true);
                     }
-                    if peer.trust != "revoked" && ui.button("İptal Et (Engelle)").clicked() {
+                    if peer.trust != "revoked"
+                        && ui
+                            .button(lang.pick("Revoke (Block)", "İptal Et (Engelle)"))
+                            .clicked()
+                    {
                         self.peer_actions(&peer, false);
                     }
                     if ui
-                        .button("Unut")
-                        .on_hover_text("Eşi kayıtlı listeden sil")
+                        .button(lang.pick("Forget", "Unut"))
+                        .on_hover_text(
+                            lang.pick("Remove peer from saved list", "Eşi kayıtlı listeden sil"),
+                        )
                         .clicked()
                     {
                         self.forget_peer(&peer);
@@ -210,14 +253,14 @@ impl KabloApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     let short_fp = format_short_fingerprint(&peer.fingerprint);
-                    ui.label(format!("Parmak izi: {short_fp}"))
+                    ui.label(lang.fmt_fingerprint(&short_fp))
                         .on_hover_text(&peer.fingerprint);
-                    if ui.small_button("Kopyala").clicked() {
+                    if ui.small_button(lang.pick("Copy", "Kopyala")).clicked() {
                         ui.ctx().copy_text(peer.fingerprint.clone());
                     }
                     if let Some(seconds) = peer.last_handshake_seconds_ago {
                         ui.separator();
-                        ui.label(format!("El sıkışma: {seconds} sn önce"));
+                        ui.label(lang.fmt_handshake_ago(seconds));
                     }
                     if peer.tx_bytes > 0 || peer.rx_bytes > 0 {
                         ui.separator();
@@ -233,13 +276,17 @@ impl KabloApp {
     }
 
     pub(crate) fn ports_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Oyun Portları (Güvenlik Duvarı)");
-        ui.label("Varsayılan-red: yalnızca aşağıda izin verilen portlar kabul edilir.");
+        let lang = self.lang;
+        ui.heading(lang.pick("Game Ports (Firewall)", "Oyun Portları (Güvenlik Duvarı)"));
+        ui.label(lang.pick(
+            "Default-deny: only ports explicitly listed below are accepted.",
+            "Varsayılan-red: yalnızca aşağıda izin verilen portlar kabul edilir.",
+        ));
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.port_is_tcp, true, "TCP");
             ui.radio_value(&mut self.port_is_tcp, false, "UDP");
             ui.text_edit_singleline(&mut self.port_entry);
-            if ui.button("Port ekle").clicked() {
+            if ui.button(lang.pick("Add port", "Port ekle")).clicked() {
                 self.add_port();
             }
         });
@@ -248,9 +295,10 @@ impl KabloApp {
             None => (Vec::new(), Vec::new()),
         };
         ui.separator();
-        ui.small(
+        ui.small(lang.pick(
+            "Tip: Some LAN games rely on multicast discovery; since Kablo routes only 10.99.0.0/16 host-only traffic, allow the server port and use Direct Connect (10.99.x.y:PORT).",
             "İpucu: Bazı oyunların yerel ağ (LAN) keşfi multicast kullanır; Kablo yalnızca 10.99.0.0/16 host-only ağını yönlendirdiği için sunucu portunu ekleyip Doğrudan Bağlan (10.99.x.y:PORT) ile bağlanın.",
-        );
+        ));
         ui.separator();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -258,7 +306,7 @@ impl KabloApp {
                 for port in ports.0 {
                     ui.horizontal(|ui| {
                         ui.label(port.to_string());
-                        if ui.button("Sil").clicked() {
+                        if ui.button(lang.pick("Remove", "Sil")).clicked() {
                             self.remove_port(port, true);
                         }
                     });
@@ -269,7 +317,7 @@ impl KabloApp {
                 for port in ports.1 {
                     ui.horizontal(|ui| {
                         ui.label(port.to_string());
-                        if ui.button("Sil").clicked() {
+                        if ui.button(lang.pick("Remove", "Sil")).clicked() {
                             self.remove_port(port, false);
                         }
                     });
@@ -277,18 +325,15 @@ impl KabloApp {
             });
         });
         if let Some((port, tcp)) = self.pending_sensitive_port {
-            egui::Window::new("Güvenlik onayı")
+            egui::Window::new(lang.pick("Security confirmation", "Güvenlik onayı"))
                 .collapsible(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "{port} numaralı {} portu (SSH/SMB/RDP) hassas erişim açar. Devam edilsin?",
-                        if tcp { "TCP" } else { "UDP" }
-                    ));
+                    ui.label(lang.fmt_sensitive_port_warning(port, tcp));
                     ui.horizontal(|ui| {
-                        if ui.button("Onayla").clicked() {
+                        if ui.button(lang.pick("Confirm", "Onayla")).clicked() {
                             self.commit_port(port, tcp, true);
                         }
-                        if ui.button("Vazgeç").clicked() {
+                        if ui.button(lang.pick("Cancel", "Vazgeç")).clicked() {
                             self.pending_sensitive_port = None;
                         }
                     });
@@ -297,30 +342,26 @@ impl KabloApp {
     }
 
     pub(crate) fn security_panel(&self, ui: &mut egui::Ui) {
-        ui.heading("Güvenlik Sayaçları");
+        let lang = self.lang;
+        ui.heading(lang.pick("Security Counters", "Güvenlik Sayaçları"));
         let Some(status) = self.status.as_ref() else {
-            ui.label("Daemon'a bağlanılamıyor.");
+            ui.label(lang.pick("Cannot connect to daemon.", "Daemon'a bağlanılamıyor."));
             return;
         };
-        ui.label(format!(
-            "Sessizce düşürülen paket: {}",
-            status.drops.malformed
+        ui.label(lang.fmt_counter(
+            "Silently dropped packets",
+            "Sessizce düşürülen paket",
+            status.drops.malformed,
         ));
-        ui.label(format!(
-            "Kimlik doğrulama reddi: {}",
-            status.drops.authentication
+        ui.label(lang.fmt_counter(
+            "Authentication rejections",
+            "Kimlik doğrulama reddi",
+            status.drops.authentication,
         ));
-        ui.label(format!("Replay reddi: {}", status.drops.replay));
-        ui.label(format!("Bogon reddi: {}", status.drops.bogon));
-        ui.label(format!("Politika reddi: {}", status.drops.policy));
-        let rekey = match status.last_rekey_seconds_ago {
-            Some(seconds) => format!("{seconds} saniye önce"),
-            None => "Henüz yok".to_string(),
-        };
-        ui.label(format!("Son rekey: {rekey}"));
-        ui.label(format!(
-            "DHT: {} ({} düğüm)",
-            status.dht_state, status.dht_nodes
-        ));
+        ui.label(lang.fmt_counter("Replay rejections", "Replay reddi", status.drops.replay));
+        ui.label(lang.fmt_counter("Bogon rejections", "Bogon reddi", status.drops.bogon));
+        ui.label(lang.fmt_counter("Policy rejections", "Politika reddi", status.drops.policy));
+        ui.label(lang.fmt_rekey_ago(status.last_rekey_seconds_ago));
+        ui.label(lang.fmt_dht_status(&status.dht_state, status.dht_nodes));
     }
 }

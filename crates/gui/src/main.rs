@@ -3,6 +3,7 @@
 
 mod actions;
 mod app;
+mod i18n;
 mod icon;
 mod ipc;
 mod panels;
@@ -57,7 +58,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let Some(mut single_instance) = single_instance::SingleInstance::acquire()? else {
         return Ok(());
     };
-    let startup_receiver = start_service_in_background()?;
+    let lang = i18n::Lang::detect();
+    let startup_receiver = start_service_in_background(lang)?;
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([760.0, 620.0])
@@ -81,13 +83,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         "Kablo",
         options,
         Box::new(move |cc| {
-            let tray = TrayMenu::new(cc.egui_ctx.clone())?;
+            let tray = TrayMenu::new(cc.egui_ctx.clone(), lang)?;
             single_instance.attach_context(cc.egui_ctx.clone());
             Ok(Box::new(KabloApp::new(
                 tray,
                 single_instance,
                 startup_receiver,
                 cc.egui_ctx.clone(),
+                lang,
             )?))
         }),
     )?;

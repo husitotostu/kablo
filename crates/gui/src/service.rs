@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use kablo_daemon::control::{ControlRequest, ControlResponse};
 use std::io;
 use std::path::Path;
@@ -12,18 +13,28 @@ pub(crate) const DEFAULT_SOCKET: &str = kablo_platform_windows::GUI_PIPE_NAME;
 
 pub(crate) const EXIT_IPC_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(target_os = "linux")]
-const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DAEMON_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(crate) fn start_service_in_background() -> io::Result<Receiver<io::Result<()>>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndpointProbe {
+    Ready,
+    NotReady,
+    #[cfg(target_os = "linux")]
+    PermissionDenied,
+}
+
+pub(crate) fn start_service_in_background(lang: Lang) -> io::Result<Receiver<io::Result<()>>> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("kablo-service-start".to_string())
         .spawn(move || {
-            if let Err(error) = sender.send(ensure_service_available(Path::new(DEFAULT_SOCKET))) {
+            if let Err(error) =
+                sender.send(ensure_service_available(Path::new(DEFAULT_SOCKET), lang))
+            {
                 eprintln!("Kablo service start result could not be delivered: {error}");
             }
         })?;
@@ -34,19 +45,29 @@ pub(crate) fn wait_for_socket_ready(
     socket_path: &Path,
     timeout: Duration,
     poll_interval: Duration,
+    lang: Lang,
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if is_verified_endpoint_reachable(socket_path) {
-            return Ok(());
+        match probe_endpoint(socket_path) {
+            EndpointProbe::Ready => return Ok(()),
+            #[cfg(target_os = "linux")]
+            EndpointProbe::PermissionDenied => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    lang.ipc_permission_denied(),
+                ));
+            }
+            EndpointProbe::NotReady => {}
+        }
+        #[cfg(target_os = "linux")]
+        if socket_path == Path::new(DEFAULT_SOCKET) && is_systemd_service_failed() {
+            return Err(io::Error::other(lang.service_failed_after_start()));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
-                    "servis başladı ancak GUI IPC uç noktası {} saniye içinde hazır olmadı",
-                    timeout.as_secs()
-                ),
+                lang.fmt_ipc_timeout(timeout.as_secs()),
             ));
         }
         thread::sleep(poll_interval);
@@ -56,7 +77,7 @@ pub(crate) fn wait_for_socket_ready(
 pub(crate) fn wait_for_socket_closed(socket_path: &Path) {
     let deadline = Instant::now() + DAEMON_EXIT_WAIT_TIMEOUT;
     while Instant::now() < deadline {
-        if !is_verified_endpoint_reachable(socket_path) {
+        if probe_endpoint(socket_path) != EndpointProbe::Ready {
             return;
         }
         thread::sleep(SOCKET_POLL_INTERVAL);
@@ -64,9 +85,24 @@ pub(crate) fn wait_for_socket_closed(socket_path: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_service_available(socket_path: &Path) -> io::Result<()> {
-    if is_verified_endpoint_reachable(socket_path) {
-        return Ok(());
+fn is_systemd_service_failed() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-failed", "--quiet", "kablo.service"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_service_available(socket_path: &Path, lang: Lang) -> io::Result<()> {
+    match probe_endpoint(socket_path) {
+        EndpointProbe::Ready => return Ok(()),
+        EndpointProbe::PermissionDenied => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                lang.ipc_permission_denied(),
+            ));
+        }
+        EndpointProbe::NotReady => {}
     }
     let active = std::process::Command::new("systemctl")
         .args(["is-active", "--quiet", "kablo.service"])
@@ -75,39 +111,53 @@ fn ensure_service_available(socket_path: &Path) -> io::Result<()> {
     if !active {
         run_service_action("start")?;
     }
-    wait_for_socket_ready(socket_path, SOCKET_WAIT_TIMEOUT, SOCKET_POLL_INTERVAL)
+    wait_for_socket_ready(socket_path, SOCKET_WAIT_TIMEOUT, SOCKET_POLL_INTERVAL, lang)
 }
 
 #[cfg(windows)]
-fn ensure_service_available(socket_path: &Path) -> io::Result<()> {
-    if is_verified_endpoint_reachable(socket_path) {
+fn ensure_service_available(socket_path: &Path, lang: Lang) -> io::Result<()> {
+    if probe_endpoint(socket_path) == EndpointProbe::Ready {
         return Ok(());
     }
     kablo_platform_windows::start_service()?;
-    wait_for_socket_ready(socket_path, SOCKET_WAIT_TIMEOUT, SOCKET_POLL_INTERVAL)
+    wait_for_socket_ready(socket_path, SOCKET_WAIT_TIMEOUT, SOCKET_POLL_INTERVAL, lang)
 }
 
 #[cfg(target_os = "linux")]
-fn is_verified_endpoint_reachable(socket_path: &Path) -> bool {
+fn probe_endpoint(socket_path: &Path) -> EndpointProbe {
     use std::fs;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
 
-    let Ok(metadata) = fs::symlink_metadata(socket_path) else {
-        return false;
+    let metadata = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return EndpointProbe::PermissionDenied;
+        }
+        Err(_) => return EndpointProbe::NotReady,
     };
     if !metadata.file_type().is_socket() || metadata.permissions().mode() & 0o7777 != 0o660 {
-        return false;
+        return EndpointProbe::NotReady;
     }
-    UnixStream::connect(socket_path).is_ok()
+    match UnixStream::connect(socket_path) {
+        Ok(_) => EndpointProbe::Ready,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            EndpointProbe::PermissionDenied
+        }
+        Err(_) => EndpointProbe::NotReady,
+    }
 }
 
 #[cfg(windows)]
-fn is_verified_endpoint_reachable(socket_path: &Path) -> bool {
+fn probe_endpoint(socket_path: &Path) -> EndpointProbe {
     let Some(name) = socket_path.to_str() else {
-        return false;
+        return EndpointProbe::NotReady;
     };
-    kablo_platform_windows::is_local_pipe_available(name)
+    if kablo_platform_windows::is_local_pipe_available(name) {
+        EndpointProbe::Ready
+    } else {
+        EndpointProbe::NotReady
+    }
 }
 
 pub(crate) fn execute_shutdown_sequence<F, W, S>(
@@ -206,6 +256,7 @@ mod tests {
             &socket_path,
             Duration::from_secs(1),
             Duration::from_millis(20),
+            Lang::En,
         );
         let listener = creator
             .join()

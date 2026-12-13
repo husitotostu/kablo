@@ -7,6 +7,7 @@ pub enum TrayAction {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::TrayAction;
+    use crate::i18n::Lang;
     use eframe::egui;
     use ksni::blocking::TrayMethods;
     use ksni::menu::{MenuItem, StandardItem};
@@ -16,6 +17,7 @@ mod platform {
     struct KabloTray {
         sender: Sender<TrayAction>,
         ctx: egui::Context,
+        lang: Lang,
     }
 
     impl ksni::Tray for KabloTray {
@@ -43,7 +45,7 @@ mod platform {
             let exit_ctx = self.ctx.clone();
             vec![
                 StandardItem {
-                    label: "Göster / Gizle".to_string(),
+                    label: self.lang.pick("Show / Hide", "Göster / Gizle").to_string(),
                     activate: Box::new(move |_| {
                         if let Err(error) = show_sender.send(TrayAction::ToggleVisibility) {
                             eprintln!("Kablo tray event could not be delivered: {error}");
@@ -54,7 +56,7 @@ mod platform {
                 }
                 .into(),
                 StandardItem {
-                    label: "Çıkış".to_string(),
+                    label: self.lang.pick("Exit", "Çıkış").to_string(),
                     activate: Box::new(move |_| {
                         if let Err(error) = exit_sender.send(TrayAction::Exit) {
                             eprintln!("Kablo tray event could not be delivered: {error}");
@@ -74,9 +76,9 @@ mod platform {
     }
 
     impl TrayMenu {
-        pub fn new(ctx: egui::Context) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        pub fn new(ctx: egui::Context, lang: Lang) -> Result<Self, Box<dyn Error + Send + Sync>> {
             let (sender, receiver) = mpsc::channel();
-            let handle = KabloTray { sender, ctx }.spawn()?;
+            let handle = KabloTray { sender, ctx, lang }.spawn()?;
             Ok(Self {
                 handle: Some(handle),
                 receiver,
@@ -105,6 +107,7 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::TrayAction;
+    use crate::i18n::Lang;
     use eframe::egui;
     use std::error::Error;
     use std::sync::mpsc::{self, Receiver};
@@ -117,9 +120,14 @@ mod platform {
     }
 
     impl TrayMenu {
-        pub fn new(ctx: egui::Context) -> Result<Self, Box<dyn Error + Send + Sync>> {
-            let show_hide = MenuItem::with_id("kablo-show-hide", "Göster / Gizle", true, None);
-            let exit = MenuItem::with_id("kablo-exit", "Çıkış", true, None);
+        pub fn new(ctx: egui::Context, lang: Lang) -> Result<Self, Box<dyn Error + Send + Sync>> {
+            let show_hide = MenuItem::with_id(
+                "kablo-show-hide",
+                lang.pick("Show / Hide", "Göster / Gizle"),
+                true,
+                None,
+            );
+            let exit = MenuItem::with_id("kablo-exit", lang.pick("Exit", "Çıkış"), true, None);
             let show_hide_id = show_hide.id().clone();
             let exit_id = exit.id().clone();
             let menu = Menu::with_items(&[&show_hide, &exit])?;

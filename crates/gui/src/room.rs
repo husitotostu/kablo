@@ -1,24 +1,53 @@
+use crate::i18n::Lang;
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 pub(crate) const MAX_ROOM_NAME_BYTES: usize = 128;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomValidationError {
+    ControlChars,
+    EmptyName,
+    NameTooLong,
+    ShortPassword,
+}
+
+impl RoomValidationError {
+    pub(crate) fn message(self, lang: Lang) -> &'static str {
+        match self {
+            Self::ControlChars => lang.pick(
+                "Room name cannot contain control characters.",
+                "Oda adı kontrol karakteri içeremez.",
+            ),
+            Self::EmptyName => lang.pick("Room name cannot be empty.", "Oda adı boş olamaz."),
+            Self::NameTooLong => lang.pick(
+                "Room name must be at most 128 bytes.",
+                "Oda adı en fazla 128 bayt olabilir.",
+            ),
+            Self::ShortPassword => lang.pick(
+                "Password must be at least 12 characters.",
+                "Parola en az 12 karakter olmalıdır.",
+            ),
+        }
+    }
+}
+
 pub(crate) fn validate_room_credentials(
     room_name: &str,
     password: &str,
-) -> Result<String, &'static str> {
+) -> Result<String, RoomValidationError> {
     if room_name.chars().any(char::is_control) {
-        return Err("Oda adı kontrol karakteri içeremez.");
+        return Err(RoomValidationError::ControlChars);
     }
     let trimmed = room_name.trim();
     if trimmed.is_empty() {
-        return Err("Oda adı boş olamaz.");
+        return Err(RoomValidationError::EmptyName);
     }
     if trimmed.len() > MAX_ROOM_NAME_BYTES {
-        return Err("Oda adı en fazla 128 bayt olabilir.");
+        return Err(RoomValidationError::NameTooLong);
     }
     if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err("Parola en az 12 karakter olmalıdır.");
+        return Err(RoomValidationError::ShortPassword);
     }
     Ok(trimmed.to_string())
 }
@@ -66,8 +95,15 @@ pub(crate) fn clear_all_room_secrets(
     *show_password = false;
 }
 
-pub(crate) fn room_details_for_clipboard(room_name: &str, password: &str) -> Zeroizing<String> {
-    Zeroizing::new(format!("Oda: {room_name}\nParola: {password}"))
+pub(crate) fn room_details_for_clipboard(
+    room_name: &str,
+    password: &str,
+    lang: Lang,
+) -> Zeroizing<String> {
+    match lang {
+        Lang::En => Zeroizing::new(format!("Room: {room_name}\nPassword: {password}")),
+        Lang::Tr => Zeroizing::new(format!("Oda: {room_name}\nParola: {password}")),
+    }
 }
 
 #[cfg(test)]
@@ -84,27 +120,27 @@ mod tests {
 
         assert_eq!(
             validate_room_credentials("", "gizli-parola-123"),
-            Err("Oda adı boş olamaz.")
+            Err(RoomValidationError::EmptyName)
         );
         assert_eq!(
             validate_room_credentials("   ", "gizli-parola-123"),
-            Err("Oda adı boş olamaz.")
+            Err(RoomValidationError::EmptyName)
         );
         assert_eq!(
             validate_room_credentials("oda\nadi", "gizli-parola-123"),
-            Err("Oda adı kontrol karakteri içeremez.")
+            Err(RoomValidationError::ControlChars)
         );
         assert_eq!(
             validate_room_credentials("\toda", "gizli-parola-123"),
-            Err("Oda adı kontrol karakteri içeremez.")
+            Err(RoomValidationError::ControlChars)
         );
         assert_eq!(
             validate_room_credentials(&"a".repeat(MAX_ROOM_NAME_BYTES + 1), "gizli-parola-123"),
-            Err("Oda adı en fazla 128 bayt olabilir.")
+            Err(RoomValidationError::NameTooLong)
         );
         assert_eq!(
             validate_room_credentials("arkadas-lan", "kisa"),
-            Err("Parola en az 12 karakter olmalıdır.")
+            Err(RoomValidationError::ShortPassword)
         );
         assert!(!can_join_room("   ", "gizli-parola-123"));
         assert!(!can_join_room("arkadas-lan", "kisa"));
@@ -136,12 +172,18 @@ mod tests {
 
     #[test]
     fn clipboard_payload_is_zeroizing_and_contains_room_and_password() {
-        let payload = room_details_for_clipboard("oyun-odasi", "gizli-parola-123");
+        let payload_en = room_details_for_clipboard("game-room", "secret-pass-123", Lang::En);
         assert_eq!(
-            payload.as_str(),
+            payload_en.as_str(),
+            "Room: game-room\nPassword: secret-pass-123"
+        );
+        drop(payload_en);
+        let payload_tr = room_details_for_clipboard("oyun-odasi", "gizli-parola-123", Lang::Tr);
+        assert_eq!(
+            payload_tr.as_str(),
             "Oda: oyun-odasi\nParola: gizli-parola-123"
         );
-        drop(payload);
+        drop(payload_tr);
     }
 
     #[test]

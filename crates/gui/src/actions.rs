@@ -29,15 +29,22 @@ impl KabloApp {
     pub(crate) fn join_room(&mut self) {
         if self.status.is_none() {
             clear_secret_buffer(&mut self.active_room_password);
-            self.error = Some("Servis henüz hazır değil, lütfen bekleyin.".to_string());
+            self.error = Some(
+                self.lang
+                    .pick(
+                        "Service is not ready yet, please wait.",
+                        "Servis henüz hazır değil, lütfen bekleyin.",
+                    )
+                    .to_string(),
+            );
             self.room_copy_status = None;
             return;
         }
         let room_name = match validate_room_credentials(&self.room_name, &self.password) {
             Ok(room_name) => room_name,
-            Err(message) => {
+            Err(error) => {
                 clear_secret_buffer(&mut self.active_room_password);
-                self.error = Some(message.to_string());
+                self.error = Some(error.message(self.lang).to_string());
                 self.room_copy_status = None;
                 return;
             }
@@ -48,7 +55,14 @@ impl KabloApp {
             match self.direct_peer.trim().parse() {
                 Ok(address) => Some(address),
                 Err(_) => {
-                    self.error = Some("Doğrudan eş adresi geçersiz.".to_string());
+                    self.error = Some(
+                        self.lang
+                            .pick(
+                                "Invalid direct peer IP:Port address.",
+                                "Doğrudan eş adresi geçersiz.",
+                            )
+                            .to_string(),
+                    );
                     clear_secret_buffer(&mut self.password);
                     clear_secret_buffer(&mut self.active_room_password);
                     self.show_password = false;
@@ -108,7 +122,14 @@ impl KabloApp {
         let port = match self.port_entry.trim().parse::<u16>() {
             Ok(port) if port != 0 => port,
             _ => {
-                self.error = Some("1 ile 65535 arasında bir port girin.".to_string());
+                self.error = Some(
+                    self.lang
+                        .pick(
+                            "Enter a port between 1 and 65535.",
+                            "1 ile 65535 arasında bir port girin.",
+                        )
+                        .to_string(),
+                );
                 return;
             }
         };
@@ -121,7 +142,14 @@ impl KabloApp {
 
     pub(crate) fn commit_port(&mut self, port: u16, tcp: bool, confirm_sensitive: bool) {
         let Some(status) = self.status.as_ref() else {
-            self.error = Some("Daemon durum bilgisi henüz alınmadı.".to_string());
+            self.error = Some(
+                self.lang
+                    .pick(
+                        "Daemon status has not been received yet.",
+                        "Daemon durum bilgisi henüz alınmadı.",
+                    )
+                    .to_string(),
+            );
             return;
         };
         let mut allowed_tcp = status.allowed_tcp.clone();

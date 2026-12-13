@@ -1,6 +1,7 @@
 use super::{PacketBuf, Runtime, MAX_LOOP_BATCH, MAX_PACKET_BYTES};
 use crate::control::ControlMessage;
 use crate::logging::{DropCounters, DropReason};
+use kablo_dht::DhtNode;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io;
@@ -24,6 +25,7 @@ pub enum RuntimeEvent {
     UdpClosed(io::Error),
     ControlReady,
     ControlClosed,
+    BootstrapNodes(Vec<SocketAddr>),
     IdleShutdown,
 }
 
@@ -316,6 +318,21 @@ impl Runtime {
             RuntimeEvent::ControlReady => self.drain_controls(control_queue),
             RuntimeEvent::ControlClosed => {
                 Err(io::Error::new(io::ErrorKind::BrokenPipe, "control channel stopped").into())
+            }
+            RuntimeEvent::BootstrapNodes(addresses) => {
+                let now = Instant::now();
+                for address in addresses {
+                    if !self.bootstrap_nodes.contains(&address) {
+                        self.bootstrap_nodes.push(address);
+                    }
+                    self.remember_dht_node(DhtNode {
+                        id: [0u8; 20],
+                        address,
+                        last_seen: now,
+                        verified: false,
+                    });
+                }
+                Ok(false)
             }
             RuntimeEvent::IdleShutdown => {
                 if self.room_keys.is_none() {

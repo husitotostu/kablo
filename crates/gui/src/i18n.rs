@@ -1,0 +1,176 @@
+use std::env;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lang {
+    En,
+    Tr,
+}
+
+impl Lang {
+    pub(crate) fn detect() -> Self {
+        for key in ["KABLO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(value) = env::var(key) {
+                if let Some(lang) = Self::parse(&value) {
+                    return lang;
+                }
+            }
+        }
+        Self::En
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("tr") {
+            Some(Self::Tr)
+        } else if lower.starts_with("en") || lower == "c" || lower == "posix" {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn toggle(self) -> Self {
+        match self {
+            Self::En => Self::Tr,
+            Self::Tr => Self::En,
+        }
+    }
+
+    pub(crate) fn switch_button_label(self) -> &'static str {
+        match self {
+            Self::En => "TR",
+            Self::Tr => "EN",
+        }
+    }
+
+    pub(crate) fn switch_button_tooltip(self) -> &'static str {
+        match self {
+            Self::En => "Türkçeye geç",
+            Self::Tr => "Switch to English",
+        }
+    }
+
+    pub(crate) fn pick(self, en: &'static str, tr: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::Tr => tr,
+        }
+    }
+
+    pub(crate) fn fmt_service_start_failed(self, error: &impl std::fmt::Display) -> String {
+        match self {
+            Self::En => format!("Could not start Kablo service: {error}"),
+            Self::Tr => format!("Kablo servisi başlatılamadı: {error}"),
+        }
+    }
+
+    pub(crate) fn fmt_ipc_timeout(self, secs: u64) -> String {
+        match self {
+            Self::En => format!(
+                "service started, but GUI IPC endpoint was not ready within {secs}s (check `kablo logs`)"
+            ),
+            Self::Tr => format!(
+                "servis başladı ancak GUI IPC uç noktası {secs} saniye içinde hazır olmadı (`kablo logs` çıktısını kontrol edin)"
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ipc_permission_denied(self) -> &'static str {
+        self.pick(
+            "permission denied accessing /run/kablo/gui.sock; if you just installed Kablo, log out and log back in so 'kablo' group membership takes effect",
+            "/run/kablo/gui.sock erişimi reddedildi; Kablo'yu yeni kurduysanız 'kablo' grubunun aktif olması için oturumu kapatıp tekrar açın",
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn service_failed_after_start(self) -> &'static str {
+        self.pick(
+            "kablo.service failed right after starting; run `kablo logs` to inspect the error",
+            "kablo.service başlatıldıktan hemen sonra durdu; hata ayrıntısı için `kablo logs` komutunu çalıştırın",
+        )
+    }
+
+    pub(crate) fn fmt_active_room(self, room: &str) -> String {
+        match self {
+            Self::En => format!("Active room: {room}"),
+            Self::Tr => format!("Aktif oda: {room}"),
+        }
+    }
+
+    pub(crate) fn fmt_virtual_ip(self, identity: &str) -> String {
+        match self {
+            Self::En => format!("Virtual IP: {identity}"),
+            Self::Tr => format!("Sanal IP: {identity}"),
+        }
+    }
+
+    pub(crate) fn fmt_fingerprint(self, short_fp: &str) -> String {
+        match self {
+            Self::En => format!("Fingerprint: {short_fp}"),
+            Self::Tr => format!("Parmak izi: {short_fp}"),
+        }
+    }
+
+    pub(crate) fn fmt_handshake_ago(self, seconds: u64) -> String {
+        match self {
+            Self::En => format!("Handshake: {seconds}s ago"),
+            Self::Tr => format!("El sıkışma: {seconds} sn önce"),
+        }
+    }
+
+    pub(crate) fn fmt_sensitive_port_warning(self, port: u16, tcp: bool) -> String {
+        let proto = if tcp { "TCP" } else { "UDP" };
+        match self {
+            Self::En => {
+                format!("{proto} port {port} (SSH/SMB/RDP) exposes sensitive access. Continue?")
+            }
+            Self::Tr => format!(
+                "{port} numaralı {proto} portu (SSH/SMB/RDP) hassas erişim açar. Devam edilsin?"
+            ),
+        }
+    }
+
+    pub(crate) fn fmt_rekey_ago(self, seconds: Option<u64>) -> String {
+        match (self, seconds) {
+            (Self::En, Some(s)) => format!("Last rekey: {s} seconds ago"),
+            (Self::En, None) => "Last rekey: None yet".to_string(),
+            (Self::Tr, Some(s)) => format!("Son rekey: {s} saniye önce"),
+            (Self::Tr, None) => "Son rekey: Henüz yok".to_string(),
+        }
+    }
+
+    pub(crate) fn fmt_dht_status(self, state: &str, nodes: usize) -> String {
+        match self {
+            Self::En => format!("DHT: {state} ({nodes} nodes)"),
+            Self::Tr => format!("DHT: {state} ({nodes} düğüm)"),
+        }
+    }
+
+    pub(crate) fn fmt_counter(self, en_label: &str, tr_label: &str, count: u64) -> String {
+        match self {
+            Self::En => format!("{en_label}: {count}"),
+            Self::Tr => format!("{tr_label}: {count}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_english_and_turkish_locale_values() {
+        assert_eq!(Lang::parse("tr_TR.UTF-8"), Some(Lang::Tr));
+        assert_eq!(Lang::parse("TR"), Some(Lang::Tr));
+        assert_eq!(Lang::parse("en_US.UTF-8"), Some(Lang::En));
+        assert_eq!(Lang::parse("C"), Some(Lang::En));
+        assert_eq!(Lang::parse("   "), None);
+        assert_eq!(Lang::En.toggle(), Lang::Tr);
+        assert_eq!(Lang::Tr.toggle(), Lang::En);
+    }
+}

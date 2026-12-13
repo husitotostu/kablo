@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use crate::ipc::request_daemon_with_timeout;
 use crate::poller::{repaint_interval, PollUpdate, StatusPoller};
 use crate::room::{clear_all_room_secrets, clear_secret_buffer};
@@ -40,6 +41,7 @@ pub(crate) struct KabloApp {
     pub(crate) exit_requested: bool,
     pub(crate) service_stopped: bool,
     pub(crate) exit_started_at: Option<Instant>,
+    pub(crate) lang: Lang,
 }
 
 impl KabloApp {
@@ -48,6 +50,7 @@ impl KabloApp {
         single_instance: SingleInstance,
         startup_receiver: Receiver<io::Result<()>>,
         ctx: egui::Context,
+        lang: Lang,
     ) -> io::Result<Self> {
         let socket_path = DEFAULT_SOCKET.to_string();
         let poller = StatusPoller::spawn(PathBuf::from(&socket_path), ctx)?;
@@ -75,6 +78,7 @@ impl KabloApp {
             exit_requested: false,
             service_stopped: false,
             exit_started_at: None,
+            lang,
         })
     }
 
@@ -164,12 +168,19 @@ impl KabloApp {
                 }
                 Ok(Err(error)) => {
                     self.startup_receiver = None;
-                    self.error = Some(format!("Kablo servisi başlatılamadı: {error}"));
+                    self.error = Some(self.lang.fmt_service_start_failed(&error));
                     startup_finished = true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.startup_receiver = None;
-                    self.error = Some("Kablo servisi başlatma işlemi sonlandı.".to_string());
+                    self.error = Some(
+                        self.lang
+                            .pick(
+                                "Kablo service startup task ended unexpectedly.",
+                                "Kablo servisi başlatma işlemi sonlandı.",
+                            )
+                            .to_string(),
+                    );
                     startup_finished = true;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -242,12 +253,18 @@ impl eframe::App for KabloApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading(if self.stop_after_startup {
-                        "Servis başlatma tamamlanınca durdurulacak"
+                        self.lang.pick(
+                            "Service will stop once startup completes",
+                            "Servis başlatma tamamlanınca durdurulacak",
+                        )
                     } else {
-                        "Servis durduruluyor"
+                        self.lang.pick("Stopping service", "Servis durduruluyor")
                     });
                     ui.spinner();
-                    ui.label("Kablo kapanmadan önce ağ servisi güvenli şekilde durduruluyor.");
+                    ui.label(self.lang.pick(
+                        "Safely stopping the network service before exiting.",
+                        "Kablo kapanmadan önce ağ servisi güvenli şekilde durduruluyor.",
+                    ));
                 });
             });
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -273,11 +290,14 @@ impl eframe::App for KabloApp {
             self.status_bar(ui, ctx);
             ui.separator();
             ui.horizontal(|ui| {
-                let peers_label = crate::presets::peers_tab_label(self.status.as_ref());
-                for (index, label) in ["Oda", peers_label.as_str(), "Oyun Portları", "Güvenlik"]
-                    .iter()
-                    .enumerate()
-                {
+                let peers_label = crate::presets::peers_tab_label(self.status.as_ref(), self.lang);
+                let tabs = [
+                    self.lang.pick("Room", "Oda"),
+                    peers_label.as_str(),
+                    self.lang.pick("Game Ports", "Oyun Portları"),
+                    self.lang.pick("Security", "Güvenlik"),
+                ];
+                for (index, label) in tabs.iter().enumerate() {
                     ui.selectable_value(&mut self.tab, index, *label);
                 }
             });

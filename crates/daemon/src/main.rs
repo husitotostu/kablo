@@ -11,7 +11,7 @@ use kablo_crypto::{derive_room_keys, virtual_ipv4_address};
 use kablo_daemon::logging::{self, DropCounters, SummaryReporter};
 use kablo_daemon::runtime::{
     add_dht_node, dht_node_id, load_dht_cache, local_hostname, local_os, new_cookie_key,
-    normalize_socket_addr, Runtime, DHT_FAST_DISCOVERY_TICKS, EPHEMERAL_TTL,
+    normalize_socket_addr, Runtime, RuntimeEvent, DHT_FAST_DISCOVERY_TICKS, EPHEMERAL_TTL,
 };
 use kablo_daemon::storage::{IdentityStore, KnownPeers};
 use kablo_dht::{is_allowed_candidate, Candidate, CandidateLimiter, DhtNode};
@@ -42,18 +42,8 @@ const DEFAULT_BOOTSTRAP_HOSTS: [&str; 4] = [
     "router.utorrent.com:6881",
 ];
 
-fn resolve_bootstrap_nodes(extra: &[SocketAddr]) -> Vec<SocketAddr> {
+fn initial_bootstrap_nodes(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut bootstrap_nodes = DEFAULT_BOOTSTRAP_NODES.to_vec();
-    for host in DEFAULT_BOOTSTRAP_HOSTS {
-        if let Ok(resolved) = host.to_socket_addrs() {
-            bootstrap_nodes.extend(
-                resolved
-                    .map(normalize_socket_addr)
-                    .filter(SocketAddr::is_ipv4)
-                    .take(4),
-            );
-        }
-    }
     bootstrap_nodes.extend(extra.iter().copied().map(normalize_socket_addr));
     bootstrap_nodes.retain(|address| {
         Candidate::new(*address).is_some_and(|candidate| is_allowed_candidate(candidate, None))
@@ -61,6 +51,33 @@ fn resolve_bootstrap_nodes(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     bootstrap_nodes.sort_unstable();
     bootstrap_nodes.dedup();
     bootstrap_nodes
+}
+
+fn spawn_bootstrap_dns_resolver(event_tx: std::sync::mpsc::SyncSender<RuntimeEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("kablo-bootstrap-dns".to_string())
+        .spawn(move || {
+            let mut resolved_nodes = Vec::new();
+            for host in DEFAULT_BOOTSTRAP_HOSTS {
+                if let Ok(resolved) = host.to_socket_addrs() {
+                    resolved_nodes.extend(
+                        resolved
+                            .map(normalize_socket_addr)
+                            .filter(SocketAddr::is_ipv4)
+                            .take(4),
+                    );
+                }
+            }
+            resolved_nodes.retain(|address| {
+                Candidate::new(*address)
+                    .is_some_and(|candidate| is_allowed_candidate(candidate, None))
+            });
+            resolved_nodes.sort_unstable();
+            resolved_nodes.dedup();
+            if !resolved_nodes.is_empty() {
+                let _ = event_tx.send(RuntimeEvent::BootstrapNodes(resolved_nodes));
+            }
+        });
 }
 
 fn bind_udp_socket(listen: SocketAddr, explicit: bool) -> io::Result<UdpSocket> {
@@ -121,7 +138,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let local_ip = Ipv4Addr::from(virtual_ipv4_address(&local_public));
     let node_id = dht_node_id(identity.public_key())?;
     let state_dir = identity.state_dir().to_path_buf();
-    let bootstrap_nodes = resolve_bootstrap_nodes(&options.bootstrap);
+    let bootstrap_nodes = initial_bootstrap_nodes(&options.bootstrap);
     let mut dht_nodes = load_dht_cache(&state_dir)?;
     for address in bootstrap_nodes.iter().copied() {
         add_dht_node(
@@ -136,6 +153,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let handles = init_platform(&options, local_ip, &identity, &peers)?;
+    spawn_bootstrap_dns_resolver(handles.event_tx.clone());
 
     let socket = bind_udp_socket(options.listen, options.listen_explicit)?;
     #[cfg(target_os = "linux")]

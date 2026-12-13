@@ -56,7 +56,7 @@ impl StatusPoller {
                     Ok(ControlResponse::Status(status)) => PollUpdate::Status(status),
                     Ok(ControlResponse::Error(message)) => PollUpdate::Error(message),
                     Ok(ControlResponse::Ok) => {
-                        PollUpdate::Error("beklenmeyen daemon yanıtı".to_string())
+                        PollUpdate::Error("unexpected daemon response".to_string())
                     }
                     Err(error) => PollUpdate::Error(error.to_string()),
                 };

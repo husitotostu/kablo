@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use eframe::egui;
 use kablo_daemon::control::DaemonStatus;
 
@@ -54,19 +55,32 @@ pub(crate) fn rtt_badge(rtt_ms: u32) -> (String, egui::Color32) {
     (format!("{rtt_ms} ms"), color)
 }
 
-pub(crate) fn peer_state_badge(state: &str) -> (&'static str, egui::Color32) {
+pub(crate) fn peer_state_badge(state: &str, lang: Lang) -> (&'static str, egui::Color32) {
     match state {
-        "connected" => ("Bağlı", egui::Color32::from_rgb(90, 210, 120)),
-        "awaiting" => ("Onay Bekliyor", egui::Color32::from_rgb(240, 200, 70)),
-        "blocked" => ("Engelli", egui::Color32::from_rgb(240, 110, 110)),
-        "offline" => ("Çevrimdışı", egui::Color32::GRAY),
-        _ => ("Çevrimdışı (Onaysız)", egui::Color32::GRAY),
+        "connected" => (
+            lang.pick("Connected", "Bağlı"),
+            egui::Color32::from_rgb(90, 210, 120),
+        ),
+        "awaiting" => (
+            lang.pick("Awaiting Approval", "Onay Bekliyor"),
+            egui::Color32::from_rgb(240, 200, 70),
+        ),
+        "blocked" => (
+            lang.pick("Blocked", "Engelli"),
+            egui::Color32::from_rgb(240, 110, 110),
+        ),
+        "offline" => (lang.pick("Offline", "Çevrimdışı"), egui::Color32::GRAY),
+        _ => (
+            lang.pick("Offline (Untrusted)", "Çevrimdışı (Onaysız)"),
+            egui::Color32::GRAY,
+        ),
     }
 }
 
-pub(crate) fn peers_tab_label(status: Option<&DaemonStatus>) -> String {
+pub(crate) fn peers_tab_label(status: Option<&DaemonStatus>, lang: Lang) -> String {
+    let base = lang.pick("Peers", "Eşler");
     let Some(status) = status else {
-        return "Eşler".to_string();
+        return base.to_string();
     };
     let awaiting = status
         .peers
@@ -74,7 +88,10 @@ pub(crate) fn peers_tab_label(status: Option<&DaemonStatus>) -> String {
         .filter(|peer| peer.state == "awaiting")
         .count();
     if awaiting > 0 {
-        return format!("Eşler ({awaiting} onay bekliyor)");
+        return match lang {
+            Lang::En => format!("Peers ({awaiting} awaiting)"),
+            Lang::Tr => format!("Eşler ({awaiting} onay bekliyor)"),
+        };
     }
     let connected = status
         .peers
@@ -82,9 +99,9 @@ pub(crate) fn peers_tab_label(status: Option<&DaemonStatus>) -> String {
         .filter(|peer| peer.state == "connected")
         .count();
     if connected > 0 {
-        format!("Eşler ({connected})")
+        format!("{base} ({connected})")
     } else {
-        "Eşler".to_string()
+        base.to_string()
     }
 }
 
@@ -122,7 +139,8 @@ mod tests {
     #[test]
     fn builds_peers_tab_badge_from_status() {
         let mut status = DaemonStatus::default();
-        assert_eq!(peers_tab_label(Some(&status)), "Eşler");
+        assert_eq!(peers_tab_label(Some(&status), Lang::En), "Peers");
+        assert_eq!(peers_tab_label(Some(&status), Lang::Tr), "Eşler");
         status.peers.push(ControlPeer {
             virtual_ip: "10.99.1.2".to_string(),
             fingerprint: "sha256:aa".to_string(),
@@ -135,7 +153,8 @@ mod tests {
             tx_bytes: 0,
             rx_bytes: 0,
         });
-        assert_eq!(peers_tab_label(Some(&status)), "Eşler (1)");
+        assert_eq!(peers_tab_label(Some(&status), Lang::En), "Peers (1)");
+        assert_eq!(peers_tab_label(Some(&status), Lang::Tr), "Eşler (1)");
         status.peers.push(ControlPeer {
             virtual_ip: "10.99.1.3".to_string(),
             fingerprint: "sha256:bb".to_string(),
@@ -148,6 +167,13 @@ mod tests {
             tx_bytes: 0,
             rx_bytes: 0,
         });
-        assert_eq!(peers_tab_label(Some(&status)), "Eşler (1 onay bekliyor)");
+        assert_eq!(
+            peers_tab_label(Some(&status), Lang::En),
+            "Peers (1 awaiting)"
+        );
+        assert_eq!(
+            peers_tab_label(Some(&status), Lang::Tr),
+            "Eşler (1 onay bekliyor)"
+        );
     }
 }
