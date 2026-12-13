@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$PackageDirectory = $PSScriptRoot
+    [string]$PackageDirectory = $PSScriptRoot,
+    [string]$DesktopUserSid = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,13 @@ $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $installDirectory = Join-Path $env:ProgramFiles 'Kablo'
 $dataDirectory = Join-Path $env:ProgramData 'Kablo'
 $installerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$targetSid = $installerSid
+if (-not [string]::IsNullOrWhiteSpace($DesktopUserSid)) {
+    if ($DesktopUserSid -notmatch '^S-1-[0-9-]+$') {
+        throw "Invalid DesktopUserSid format: $DesktopUserSid"
+    }
+    $targetSid = $DesktopUserSid
+}
 $serviceName = 'KabloService'
 $serviceHostSource = Join-Path $package 'kablo-service.exe'
 $daemonSource = Join-Path $package 'kablo-daemon.exe'
@@ -90,11 +98,11 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     throw 'Failed to set the ProgramData\Kablo ACL.'
 }
-Set-Content -LiteralPath (Join-Path $dataDirectory 'owner.sid') -Value $installerSid -NoNewline -Encoding ascii
+Set-Content -LiteralPath (Join-Path $dataDirectory 'owner.sid') -Value $targetSid -NoNewline -Encoding ascii
 $logsDirectory = Join-Path $dataDirectory 'logs'
 New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
 & icacls.exe $logsDirectory /inheritance:r /setowner '*S-1-5-18' /grant:r `
-    '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' "*${installerSid}:(OI)(CI)(RX)" | Out-Null
+    '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' "*${targetSid}:(OI)(CI)(RX)" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw 'Failed to set the ProgramData\Kablo\logs ACL.'
 }
@@ -113,7 +121,7 @@ else {
 }
 Set-Service -Name $serviceName -StartupType Manual
 
-$serviceSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RPWPLC;;;$installerSid)"
+$serviceSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RPWPLC;;;$targetSid)"
 & sc.exe sdset $serviceName $serviceSddl | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw 'Failed to restrict KabloService permissions.'
