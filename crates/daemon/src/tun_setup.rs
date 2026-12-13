@@ -1,0 +1,168 @@
+use crate::runtime::{PacketBuf, RuntimeEvent, PACKET_POOL_CAPACITY};
+use kablo_tun::FIXED_MTU;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc;
+
+pub const VIRTUAL_NETWORK: &str = "10.99.0.0/16";
+
+pub fn lookup_group_gid(name: &str) -> io::Result<u32> {
+    let groups = fs::read_to_string("/etc/group")?;
+    for line in groups.lines() {
+        let fields = line.split(':').collect::<Vec<_>>();
+        if fields.first().copied() == Some(name) {
+            let group_id = fields.get(2).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "group entry is incomplete")
+            })?;
+            return group_id.parse::<u32>().map_err(io::Error::other);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "required kablo group does not exist",
+    ))
+}
+
+pub fn ensure_route_available() -> io::Result<()> {
+    let output = Command::new("ip")
+        .args(["-4", "route", "show", "exact", VIRTUAL_NETWORK])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("could not inspect virtual subnet route"));
+    }
+    if !output.stdout.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "10.99.0.0/16 already has a route; refusing to alter it",
+        ));
+    }
+    Ok(())
+}
+
+pub fn ensure_tun_name_available(name: &str) -> io::Result<()> {
+    let path = PathBuf::from("/sys/class/net").join(name);
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "refusing to attach to an existing network interface",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn configure_tun(name: &str, address: Ipv4Addr) -> io::Result<()> {
+    run_ip(["address", "add", &format!("{address}/16"), "dev", name])?;
+    run_ip([
+        "link",
+        "set",
+        "dev",
+        name,
+        "mtu",
+        &FIXED_MTU.to_string(),
+        "up",
+    ])
+}
+
+fn run_ip<const N: usize>(arguments: [&str; N]) -> io::Result<()> {
+    let output = Command::new("ip").args(arguments).output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("ip command failed while configuring TUN"))
+    }
+}
+
+pub fn verify_tun_route(name: &str) -> io::Result<()> {
+    let output = Command::new("ip")
+        .args(["-4", "route", "show", "exact", VIRTUAL_NETWORK])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("could not verify virtual subnet route"));
+    }
+    let route = std::str::from_utf8(&output.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "route output is not UTF-8"))?;
+    if !route_is_exclusively_on_interface(route, name) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "10.99.0.0/16 route is not exclusively attached to the TUN",
+        ));
+    }
+    Ok(())
+}
+
+pub fn route_is_exclusively_on_interface(route: &str, name: &str) -> bool {
+    let mut lines = route.lines();
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() || line.split_whitespace().next() != Some(VIRTUAL_NETWORK) {
+        return false;
+    }
+    if line.split_whitespace().any(|field| field == "via") {
+        return false;
+    }
+    let mut fields = line.split_whitespace();
+    while let Some(field) = fields.next() {
+        if field == "dev" {
+            return fields.next() == Some(name);
+        }
+    }
+    false
+}
+
+pub fn process_ids() -> io::Result<(u32, u32)> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let uid = status_id(&status, "Uid:")?;
+    let gid = status_id(&status, "Gid:")?;
+    Ok((uid, gid))
+}
+
+fn status_id(status: &str, field: &str) -> io::Result<u32> {
+    status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(field)?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing process id in status"))
+}
+
+pub fn read_tun(mut tun: File, sender: mpsc::SyncSender<RuntimeEvent>) {
+    let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(PACKET_POOL_CAPACITY);
+    let mut buffer = vec![0u8; FIXED_MTU];
+    loop {
+        match tun.read(&mut buffer) {
+            Ok(0) => {
+                let _ = sender.send(RuntimeEvent::TunClosed);
+                return;
+            }
+            Ok(length) if length <= FIXED_MTU => {
+                let next_buf = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; FIXED_MTU]);
+                let packet = PacketBuf::pooled(
+                    std::mem::replace(&mut buffer, next_buf),
+                    length,
+                    pool_tx.clone(),
+                );
+                if sender.send(RuntimeEvent::Tun(packet)).is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {
+                let _ = sender.send(RuntimeEvent::TunClosed);
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = sender.send(RuntimeEvent::TunClosed);
+                return;
+            }
+        }
+    }
+}
