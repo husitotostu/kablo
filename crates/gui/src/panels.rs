@@ -59,6 +59,35 @@ impl KabloApp {
         });
     }
 
+    pub(crate) fn relogin_banner(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
+        let frame = egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(72, 48, 12))
+            .stroke(egui::Stroke::new(
+                2.0_f32,
+                egui::Color32::from_rgb(245, 178, 38),
+            ))
+            .inner_margin(egui::Margin::same(12));
+        frame.show(ui, |ui| {
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 214, 102),
+                egui::RichText::new(lang.relogin_banner_title())
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(4.0);
+            ui.label(lang.relogin_banner_body());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.small(lang.relogin_quick_hint());
+                ui.monospace("sg kablo -c kablo-gui");
+                if ui.small_button(lang.pick("Copy", "Kopyala")).clicked() {
+                    ctx.copy_text("sg kablo -c kablo-gui".to_string());
+                }
+            });
+        });
+    }
+
     pub(crate) fn room_panel(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.heading(lang.pick("Room", "Oda"));

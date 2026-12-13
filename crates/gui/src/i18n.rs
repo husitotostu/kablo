@@ -82,8 +82,29 @@ impl Lang {
     #[cfg(target_os = "linux")]
     pub(crate) fn ipc_permission_denied(self) -> &'static str {
         self.pick(
-            "permission denied accessing /run/kablo/gui.sock; if you just installed Kablo, log out and log back in so 'kablo' group membership takes effect",
-            "/run/kablo/gui.sock erişimi reddedildi; Kablo'yu yeni kurduysanız 'kablo' grubunun aktif olması için oturumu kapatıp tekrar açın",
+            "Permission denied on /run/kablo/gui.sock — please log out and log back in so 'kablo' group membership takes effect.",
+            "/run/kablo/gui.sock erişimi reddedildi — 'kablo' grubunun aktif olması için oturumu kapatıp tekrar açın.",
+        )
+    }
+
+    pub(crate) fn relogin_banner_title(self) -> &'static str {
+        self.pick(
+            "⚠ ACTION REQUIRED: Log out and log back in",
+            "⚠ GEREKLİ ADIM: Oturumu kapatıp tekrar açın",
+        )
+    }
+
+    pub(crate) fn relogin_banner_body(self) -> &'static str {
+        self.pick(
+            "Kablo was just installed and your user was added to the 'kablo' group, but your current desktop session does not have this group yet. Log out and log back in (or reboot), then reopen Kablo.",
+            "Kablo yeni kuruldu ve kullanıcınız 'kablo' grubuna eklendi, ancak mevcut masaüstü oturumunuzda bu grup henüz aktif değil. Oturumu kapatıp tekrar açın (veya bilgisayarı yeniden başlatın), ardından Kablo'yu yeniden başlatın.",
+        )
+    }
+
+    pub(crate) fn relogin_quick_hint(self) -> &'static str {
+        self.pick(
+            "Or test immediately in a terminal:",
+            "Ya da oturumu kapatmadan terminalden test edin:",
         )
     }
 

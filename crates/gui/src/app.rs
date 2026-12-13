@@ -41,6 +41,7 @@ pub(crate) struct KabloApp {
     pub(crate) exit_requested: bool,
     pub(crate) service_stopped: bool,
     pub(crate) exit_started_at: Option<Instant>,
+    pub(crate) needs_relogin: bool,
     pub(crate) lang: Lang,
 }
 
@@ -78,6 +79,7 @@ impl KabloApp {
             exit_requested: false,
             service_stopped: false,
             exit_started_at: None,
+            needs_relogin: false,
             lang,
         })
     }
@@ -168,7 +170,12 @@ impl KabloApp {
                 }
                 Ok(Err(error)) => {
                     self.startup_receiver = None;
-                    self.error = Some(self.lang.fmt_service_start_failed(&error));
+                    if error.kind() == io::ErrorKind::PermissionDenied {
+                        self.needs_relogin = true;
+                        self.error = None;
+                    } else {
+                        self.error = Some(self.lang.fmt_service_start_failed(&error));
+                    }
                     startup_finished = true;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -288,6 +295,9 @@ impl eframe::App for KabloApp {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             self.status_bar(ui, ctx);
+            if self.needs_relogin {
+                self.relogin_banner(ui, ctx);
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 let peers_label = crate::presets::peers_tab_label(self.status.as_ref(), self.lang);
