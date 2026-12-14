@@ -147,13 +147,19 @@ try {
         New-Service -Name $serviceName -DisplayName 'Kablo Service' `
             -BinaryPathName $serviceHostCommand -StartupType Manual | Out-Null
     }
-    elseif ($PSVersionTable.PSVersion.Major -ge 7) {
-        Set-Service -Name $serviceName -BinaryPathName $serviceHostCommand -StartupType Manual
-    }
     else {
-        Invoke-CheckedNative -FilePath 'sc.exe' -Arguments @(
-            'config', $serviceName, 'binPath=', "\`"$serviceHost\`"", 'start=', 'demand'
-        ) -FailureMessage 'Failed to update KabloService configuration'
+        $cimService = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'"
+        if ($null -eq $cimService) {
+            throw "KabloService was found by Get-Service but not by Win32_Service."
+        }
+        $changeResult = Invoke-CimMethod -InputObject $cimService -MethodName Change -Arguments @{
+            DisplayName = 'Kablo Service'
+            PathName    = $serviceHostCommand
+            StartMode   = 'Manual'
+        }
+        if ($changeResult.ReturnValue -ne 0) {
+            throw "Failed to update KabloService configuration (Win32_Service.Change returned $($changeResult.ReturnValue))."
+        }
     }
     Set-Service -Name $serviceName -StartupType Manual
 
