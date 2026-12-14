@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PEERS: usize = 4096;
+const MAX_UNTRUSTED_PEERS: usize = 64;
 const MAX_PEER_FILE_BYTES: u64 = 1024 * 1024;
 
 static PEERS_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -127,9 +128,24 @@ impl KnownPeers {
             }
             return Ok(record.clone());
         }
-        if self.records.len() >= MAX_PEERS {
-            return Err(StorageError::InvalidData("known_peers capacity reached"));
-        }
+        let untrusted_count = self
+            .records
+            .values()
+            .filter(|r| r.state == TrustState::Untrusted)
+            .count();
+        let evicted = if untrusted_count >= MAX_UNTRUSTED_PEERS || self.records.len() >= MAX_PEERS {
+            let victim_fp = self
+                .records
+                .iter()
+                .find(|(_, r)| r.state == TrustState::Untrusted)
+                .map(|(k, _)| k.clone());
+            match victim_fp {
+                Some(fp) => self.records.remove(&fp),
+                None => return Err(StorageError::InvalidData("known_peers capacity reached")),
+            }
+        } else {
+            None
+        };
 
         let record = PeerRecord {
             fingerprint: fingerprint.clone(),
@@ -139,6 +155,9 @@ impl KnownPeers {
         self.records.insert(fingerprint.clone(), record.clone());
         if let Err(error) = self.persist() {
             self.records.remove(&fingerprint);
+            if let Some(prev) = evicted {
+                self.records.insert(prev.fingerprint.clone(), prev);
+            }
             return Err(error);
         }
         bump_peers_revision();
@@ -146,6 +165,17 @@ impl KnownPeers {
     }
 
     pub fn trust(&mut self, selector: &str) -> Result<PeerRecord, StorageError> {
+        let fingerprint = canonical_fingerprint(selector).ok_or(StorageError::PeerNotFound)?;
+        let record = self
+            .records
+            .get(&fingerprint)
+            .ok_or(StorageError::PeerNotFound)?;
+        let virtual_ip = std::net::Ipv4Addr::from(kablo_crypto::virtual_ipv4_address(
+            &x25519_dalek::PublicKey::from(record.public_key),
+        ));
+        if self.has_trusted_ip_collision(virtual_ip, &fingerprint) {
+            return Err(StorageError::PeerKeyConflict);
+        }
         self.set_state(selector, TrustState::Trusted)
     }
 

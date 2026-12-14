@@ -1,10 +1,10 @@
 use crate::security::{
-    last_error, read_allowed_pipe_sid, verify_handle_owner_is_privileged, wide_string, OwnedHandle,
-    SecurityDescriptor,
+    last_error, verify_handle_owner_is_privileged, wide_string, OwnedHandle, SecurityDescriptor,
 };
+use crate::sys_paths::read_allowed_pipe_sid;
 use crate::{
-    is_approved_pipe_name, pipe_open_mode, pipe_sddl_for_sid, PIPE_REJECT_REMOTE_CLIENTS_FLAG,
-    PIPE_SDDL,
+    is_approved_pipe_name, pipe_open_mode, pipe_sddl_for_sid, PIPE_ADMIN_ONLY_SDDL,
+    PIPE_REJECT_REMOTE_CLIENTS_FLAG,
 };
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
@@ -245,7 +245,7 @@ pub fn create_local_pipe_instance(name: &str, first_instance: bool) -> io::Resul
     ensure_approved_pipe_name(name)?;
     let sddl = read_allowed_pipe_sid()
         .and_then(|sid| pipe_sddl_for_sid(&sid))
-        .unwrap_or_else(|| PIPE_SDDL.to_string());
+        .unwrap_or_else(|| PIPE_ADMIN_ONLY_SDDL.to_string());
     let descriptor = SecurityDescriptor::from_sddl(&sddl)?;
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

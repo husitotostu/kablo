@@ -7,8 +7,9 @@ use crate::room::{
 };
 use crate::service::{spawn_shutdown_worker, DEFAULT_SOCKET};
 use crate::single_instance::SingleInstance;
+use crate::theme::ThemeMode;
 use crate::tray::{TrayAction, TrayMenu};
-use eframe::egui;
+use eframe::egui::{self, Margin};
 use kablo_daemon::control::DaemonStatus;
 use std::io;
 use std::path::PathBuf;
@@ -30,7 +31,8 @@ pub(crate) struct KabloApp {
     pub(crate) status: Option<DaemonStatus>,
     pub(crate) error: Option<String>,
     pub(crate) poll_error: Option<String>,
-    pub(crate) room_copy_status: Option<(String, Instant)>,
+    pub(crate) copy_feedback: Option<(String, Instant)>,
+    pub(crate) clipboard_secret_expires_at: Option<Instant>,
     pub(crate) startup_receiver: Option<Receiver<io::Result<()>>>,
     pub(crate) startup_succeeded: bool,
     pub(crate) join_receiver: Option<Receiver<JoinOutcome>>,
@@ -46,6 +48,8 @@ pub(crate) struct KabloApp {
     pub(crate) exit_started_at: Option<Instant>,
     pub(crate) needs_relogin: bool,
     pub(crate) lang: Lang,
+    pub(crate) theme: ThemeMode,
+    pub(crate) logo_texture: Option<egui::TextureHandle>,
 }
 
 impl KabloApp {
@@ -55,6 +59,7 @@ impl KabloApp {
         startup_receiver: Receiver<io::Result<()>>,
         ctx: egui::Context,
         lang: Lang,
+        logo_texture: Option<egui::TextureHandle>,
     ) -> io::Result<Self> {
         let socket_path = DEFAULT_SOCKET.to_string();
         let poller = StatusPoller::spawn(PathBuf::from(&socket_path), ctx.clone())?;
@@ -72,7 +77,8 @@ impl KabloApp {
             status: None,
             error: None,
             poll_error: None,
-            room_copy_status: None,
+            copy_feedback: None,
+            clipboard_secret_expires_at: None,
             startup_receiver: Some(startup_receiver),
             startup_succeeded: false,
             join_receiver: None,
@@ -88,7 +94,21 @@ impl KabloApp {
             exit_started_at: None,
             needs_relogin: false,
             lang,
+            theme: ThemeMode::Dark,
+            logo_texture,
         })
+    }
+
+    pub(crate) fn clear_password_widget_state(&self) {
+        let id = egui::Id::new("kablo_room_password");
+        self.ctx
+            .data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+    }
+
+    pub(crate) fn clear_clipboard_secret_if_active(&mut self) {
+        if self.clipboard_secret_expires_at.take().is_some() {
+            self.ctx.copy_text(String::new());
+        }
     }
 
     fn wipe_secrets(&mut self) {
@@ -97,7 +117,9 @@ impl KabloApp {
             &mut self.active_room_password,
             &mut self.show_password,
         );
-        self.room_copy_status = None;
+        self.clear_password_widget_state();
+        self.clear_clipboard_secret_if_active();
+        self.copy_feedback = None;
     }
 
     pub(crate) fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
@@ -123,7 +145,9 @@ impl KabloApp {
             &mut self.show_password,
             &mut self.exit_requested,
         );
-        self.room_copy_status = None;
+        self.clear_password_widget_state();
+        self.clear_clipboard_secret_if_active();
+        self.copy_feedback = None;
         self.exit_started_at = Some(Instant::now());
         if !self.window_visible {
             self.set_window_visible(ctx, true);
@@ -227,6 +251,14 @@ impl KabloApp {
 
 impl eframe::App for KabloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(deadline) = self.clipboard_secret_expires_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.clear_clipboard_secret_if_active();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
         if let Some(started) = self.exit_started_at {
             let elapsed = started.elapsed();
             if self.service_stopped && elapsed >= Duration::from_millis(1500) {
@@ -268,25 +300,7 @@ impl eframe::App for KabloApp {
             self.set_window_visible(ctx, false);
         }
         if self.exit_requested {
-            let heading = if self.stop_after_startup {
-                self.lang.pick(
-                    "Service will stop once startup completes",
-                    "Servis başlatma tamamlanınca durdurulacak",
-                )
-            } else {
-                self.lang.pick("Stopping service", "Servis durduruluyor")
-            };
-            let detail = self.lang.pick(
-                "Safely stopping the network service before exiting.",
-                "Kablo kapanmadan önce ağ servisi güvenli şekilde durduruluyor.",
-            );
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.heading(heading);
-                    ui.spinner();
-                    ui.label(detail);
-                });
-            });
+            self.render_exiting_view(ctx);
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -306,36 +320,46 @@ impl eframe::App for KabloApp {
                 }
             }
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.status_bar(ui, ctx);
-            if self.needs_relogin {
-                self.relogin_banner(ui, ctx);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let peers_label = crate::presets::peers_tab_label(self.status.as_ref(), self.lang);
-                let tabs = [
-                    self.lang.pick("Room", "Oda"),
-                    peers_label.as_str(),
-                    self.lang.pick("Game Ports", "Oyun Portları"),
-                    self.lang.pick("Security", "Güvenlik"),
-                ];
-                for (index, label) in tabs.iter().enumerate() {
-                    ui.selectable_value(&mut self.tab, index, *label);
-                }
+        let p = self.theme.palette();
+        egui::TopBottomPanel::top("kablo_header")
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 4,
+            }))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                self.header_bar(ui, ctx);
             });
-            ui.separator();
-            match self.tab {
+
+        if self.error.is_some() || self.poll_error.is_some() {
+            egui::TopBottomPanel::bottom("kablo_error")
+                .frame(egui::Frame::new().fill(p.canvas).inner_margin(Margin {
+                    left: 16,
+                    right: 16,
+                    top: 4,
+                    bottom: 12,
+                }))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    self.error_banner(ui);
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 8,
+                bottom: 14,
+            }))
+            .show(ctx, |ui| match self.tab {
                 0 => self.room_panel(ui),
                 1 => self.peers_panel(ui),
                 2 => self.ports_panel(ui),
                 _ => self.security_panel(ui),
-            }
-            if let Some(error) = self.error.as_deref().or(self.poll_error.as_deref()) {
-                ui.separator();
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
-        });
+            });
         if let Some(delay) = repaint_interval(
             self.window_visible,
             self.exit_requested,

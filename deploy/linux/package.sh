@@ -211,7 +211,7 @@ install -m 0755 "${SCRIPT_DIR}/verify.sh" "${STAGE_DIR}/verify.sh"
 )
 
 PAYLOAD_TGZ="${STAGE_DIR}/payload.tar.gz"
-tar -C "${STAGE_DIR}" -czf "${PAYLOAD_TGZ}" \
+tar --owner=0 --group=0 -C "${STAGE_DIR}" -czf "${PAYLOAD_TGZ}" \
     bin/kablo \
     bin/kablo-daemon \
     bin/kablo-gui \
@@ -288,14 +288,14 @@ if [[ -z "${PAYLOAD_LINE}" ]]; then
     exit 1
 fi
 
-EXTRACT_DIR="$(mktemp -d -t kablo-install.XXXXXXXXXX)"
+EXTRACT_DIR="$(mktemp -d /tmp/kablo-install.XXXXXXXXXX)"
 chmod 0700 "${EXTRACT_DIR}"
 cleanup() {
     rm -rf -- "${EXTRACT_DIR}"
 }
 trap cleanup EXIT
 
-tail -n +"${PAYLOAD_LINE}" "$0" | tar -xz -C "${EXTRACT_DIR}"
+tail -n +"${PAYLOAD_LINE}" "$0" | tar -xz --no-same-owner -C "${EXTRACT_DIR}"
 
 echo "Verifying embedded file checksums..."
 (

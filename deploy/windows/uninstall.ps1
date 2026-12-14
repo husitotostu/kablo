@@ -7,6 +7,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$scExe = Join-Path $env:SystemRoot 'System32\sc.exe'
+$systemTempRoot = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'Temp'))
+
+function Assert-NotReparsePoint {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        $attrs = [IO.File]::GetAttributes($Path)
+        if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to operate on symlink or junction: $Path"
+        }
+    }
+}
+
 try {
     if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
             [Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -31,7 +44,7 @@ try {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $scOut = & sc.exe delete $serviceName 2>&1
+            $scOut = & $scExe delete $serviceName 2>&1
             $scExit = $LASTEXITCODE
         }
         finally {
@@ -53,6 +66,7 @@ try {
 
     $shortcutPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Kablo.lnk'
     if (Test-Path -LiteralPath $shortcutPath) {
+        Assert-NotReparsePoint -Path $shortcutPath
         Remove-Item -LiteralPath $shortcutPath -Force
     }
 
@@ -71,6 +85,7 @@ try {
     }
 
     if (Test-Path -LiteralPath $installDirectory) {
+        Assert-NotReparsePoint -Path $installDirectory
         Remove-Item -LiteralPath $installDirectory -Recurse -Force
     }
 
@@ -81,7 +96,14 @@ catch {
     $errText = ($_ | Out-String).Trim()
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
         try {
-            Set-Content -LiteralPath $LogPath -Value $errText -Encoding UTF8
+            $fullLog = [IO.Path]::GetFullPath($LogPath)
+            $parentLog = Split-Path -Parent $fullLog
+            $prefix = $systemTempRoot.TrimEnd('\') + '\'
+            if ($fullLog.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                Assert-NotReparsePoint -Path $parentLog
+                Assert-NotReparsePoint -Path $fullLog
+                Set-Content -LiteralPath $fullLog -Value $errText -Encoding UTF8
+            }
         }
         catch {
         }
@@ -92,9 +114,10 @@ catch {
 finally {
     if ($SelfDelete -and -not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
         try {
-            $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+            $prefix = $systemTempRoot.TrimEnd('\') + '\'
             $scriptFull = [IO.Path]::GetFullPath($PSCommandPath)
-            if ($scriptFull.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($scriptFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                Assert-NotReparsePoint -Path $scriptFull
                 Remove-Item -LiteralPath $scriptFull -Force -ErrorAction SilentlyContinue
             }
         }

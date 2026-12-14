@@ -47,21 +47,26 @@ mod platform {
             let home_runtime = cache_root.join("kablo");
             match fs::DirBuilder::new().mode(0o700).create(&home_runtime) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::symlink_metadata(&home_runtime) {
+                        if meta.file_type().is_dir() && meta.uid() == uid {
+                            let _ = fs::set_permissions(
+                                &home_runtime,
+                                fs::Permissions::from_mode(0o700),
+                            );
+                        }
+                    }
+                }
                 Err(_) => {}
             }
             if verify_private_dir(&home_runtime, uid).is_ok() {
                 return Ok(home_runtime);
             }
         }
-        let fallback = PathBuf::from(format!("/tmp/kablo-gui-{uid}"));
-        match fs::DirBuilder::new().mode(0o700).create(&fallback) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        verify_private_dir(&fallback, uid)?;
-        Ok(fallback)
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "neither XDG_RUNTIME_DIR nor $HOME/.cache/kablo provides a private 0700 directory",
+        ))
     }
 
     impl SingleInstance {

@@ -12,6 +12,18 @@ use std::time::Duration;
 
 pub const VIRTUAL_NETWORK: &str = "10.99.0.0/16";
 
+fn resolve_ip_binary() -> io::Result<&'static str> {
+    for candidate in ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"] {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "iproute2 binary not found in fixed system directories",
+    ))
+}
+
 pub fn lookup_group_gid(name: &str) -> io::Result<u32> {
     if let Ok(gid) = kablo_platform_linux::lookup_group_gid_nss(name) {
         return Ok(gid);
@@ -33,7 +45,8 @@ pub fn lookup_group_gid(name: &str) -> io::Result<u32> {
 }
 
 pub fn ensure_route_available() -> io::Result<()> {
-    let output = Command::new("ip")
+    let ip_bin = resolve_ip_binary()?;
+    let output = Command::new(ip_bin)
         .args(["-4", "route", "show", "exact", VIRTUAL_NETWORK])
         .output()?;
     if !output.status.success() {
@@ -74,7 +87,8 @@ pub fn configure_tun(name: &str, address: Ipv4Addr) -> io::Result<()> {
 }
 
 fn run_ip<const N: usize>(arguments: [&str; N]) -> io::Result<()> {
-    let output = Command::new("ip").args(arguments).output()?;
+    let ip_bin = resolve_ip_binary()?;
+    let output = Command::new(ip_bin).args(arguments).output()?;
     if output.status.success() {
         Ok(())
     } else {
@@ -83,7 +97,8 @@ fn run_ip<const N: usize>(arguments: [&str; N]) -> io::Result<()> {
 }
 
 pub fn verify_tun_route(name: &str) -> io::Result<()> {
-    let output = Command::new("ip")
+    let ip_bin = resolve_ip_binary()?;
+    let output = Command::new(ip_bin)
         .args(["-4", "route", "show", "exact", VIRTUAL_NETWORK])
         .output()?;
     if !output.status.success() {

@@ -269,22 +269,31 @@ fn run_platform_uninstall(purge: bool) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    // Copy uninstall.ps1 to TEMP and launch detached with our PID so kablo.exe can exit and
-    // release its image lock inside %ProgramFiles%\Kablo before Remove-Item deletes the folder.
+    // Run the locked %ProgramFiles%\Kablo\uninstall.ps1 directly via absolute System32 PowerShell
+    // without staging a mutable script in %TEMP%. PowerShell loads and closes the .ps1 file before
+    // executing, so once this process exits (-WaitForPid), Remove-Item removes the install folder.
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("SystemRoot environment variable is missing or invalid"))?;
+    let powershell = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
     let pid = std::process::id();
-    let temp_script = std::env::temp_dir().join(format!("kablo-uninstall-{pid}.ps1"));
-    std::fs::copy(&script, &temp_script)?;
-    let status = Command::new("powershell.exe")
-        .env("KABLO_UNINSTALL_SCRIPT", &temp_script)
+    let status = Command::new(&powershell)
+        .current_dir(&system_root)
+        .env("KABLO_PS_EXE", &powershell)
+        .env("KABLO_UNINSTALL_SCRIPT", &script)
         .env("KABLO_CALLER_PID", pid.to_string())
         .args([
             "-NoProfile",
             "-Command",
-            "$ErrorActionPreference = 'Stop'; $psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $env:KABLO_UNINSTALL_SCRIPT + [char]34 + ' -WaitForPid ' + $env:KABLO_CALLER_PID + ' -SelfDelete'; try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $psArgs | Out-Null; exit 0 } catch { Write-Error $_.Exception.Message; exit 1 }",
+            "$ErrorActionPreference = 'Stop'; if ($env:KABLO_UNINSTALL_SCRIPT -match '\"') { throw 'Invalid script path' }; $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('\"' + $env:KABLO_UNINSTALL_SCRIPT + '\"'), '-WaitForPid', $env:KABLO_CALLER_PID); try { Start-Process -FilePath $env:KABLO_PS_EXE -WorkingDirectory $env:SystemRoot -Verb RunAs -ArgumentList $psArgs | Out-Null; exit 0 } catch { Write-Error $_.Exception.Message; exit 1 }",
         ])
         .status()?;
     if !status.success() {
-        let _ = std::fs::remove_file(&temp_script);
         return Err(io::Error::other(format!("uninstall exited with status {status}")).into());
     }
     println!("Kablo uninstaller launched.");

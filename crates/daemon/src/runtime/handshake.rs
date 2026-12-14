@@ -1,8 +1,10 @@
+use super::cookie::same_subnet;
 use super::{
     normalize_socket_addr, PendingHandshake, PendingSource, Runtime, MAX_DHT_PENDING,
     MAX_INBOUND_PENDING, MAX_PENDING, MAX_PENDING_PER_IP, MAX_REFLECTED_ADDRS,
 };
 use crate::logging::DropReason;
+use crate::storage::TrustState;
 use kablo_crypto::{build_noise_initiator, build_noise_responder, glare_winner};
 use kablo_protocol::{
     is_valid_vpn_length, PacketType, COOKIE_PAYLOAD_LEN, MSG1_LEN, MSG1_WITH_COOKIE_LEN,
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_COOKIE_RETRIES: u8 = 2;
 const GLARE_RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(500);
+const REPLACE_PENDING_COOLDOWN: Duration = Duration::from_millis(500);
 
 impl Runtime {
     pub(crate) fn handle_msg1(
@@ -22,10 +25,10 @@ impl Runtime {
         packet: &[u8],
         address: SocketAddr,
     ) -> Result<(), Box<dyn Error>> {
-        let Some(room_keys) = self.room_keys.as_ref() else {
+        if self.room_keys.is_none() {
             self.drops.record(DropReason::Policy);
             return Ok(());
-        };
+        }
         if !is_valid_vpn_length(0x01, packet.len()) {
             self.drops.record(DropReason::Malformed);
             return Ok(());
@@ -64,13 +67,17 @@ impl Runtime {
             self.drops.record(DropReason::Malformed);
             return Ok(());
         };
+        let now = Instant::now();
         if packet.len() == MSG1_LEN {
+            if !self.allow_cookie_challenge(address, now) {
+                self.drops.record(DropReason::Policy);
+                return Ok(());
+            }
             return self.send_cookie_challenge(address, timestamp_bytes, noise_message);
         }
         if !self.verify_cookie_retry(packet, address, timestamp_bytes, noise_message) {
             return Ok(());
         }
-        let now = Instant::now();
         if self
             .pending
             .get(&address)
@@ -134,36 +141,75 @@ impl Runtime {
             }
             return Ok(());
         }
-        let replacing_same_addr = self.pending.contains_key(&address);
+        let is_trusted_session = self
+            .session_addresses
+            .get(&address)
+            .and_then(|ip| self.sessions.get(ip))
+            .is_some_and(|s| s.trust_state == Some(TrustState::Trusted));
+        if !is_trusted_session && !self.allow_inbound_dh(address, now) {
+            self.drops.record(DropReason::Policy);
+            return Ok(());
+        }
+        let replacing_same_addr = if let Some(existing) = self.pending.get(&address) {
+            if !existing.initiator
+                && !is_trusted_session
+                && now.saturating_duration_since(existing.started) < REPLACE_PENDING_COOLDOWN
+            {
+                self.drops.record(DropReason::Policy);
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
         let inbound_count = self
             .pending
             .values()
             .filter(|pending| pending.source == PendingSource::Inbound)
             .count();
-        let per_ip_count = self
+        let per_subnet_count = self
             .pending
             .iter()
             .filter(|(addr, pending)| {
-                pending.source == PendingSource::Inbound && addr.ip() == address.ip()
+                pending.source == PendingSource::Inbound && same_subnet(addr.ip(), address.ip())
             })
             .count();
         if !replacing_same_addr
             && (self.pending.len() >= MAX_PENDING
                 || inbound_count >= MAX_INBOUND_PENDING
-                || per_ip_count >= MAX_PENDING_PER_IP)
+                || (!is_trusted_session && per_subnet_count >= MAX_PENDING_PER_IP))
         {
-            self.drops.record(DropReason::Policy);
-            return Ok(());
+            let evicted = is_trusted_session
+                .then(|| {
+                    self.pending
+                        .iter()
+                        .filter(|(addr, p)| {
+                            p.source == PendingSource::Inbound
+                                && !self.session_addresses.contains_key(*addr)
+                        })
+                        .min_by_key(|(_, p)| p.started)
+                        .map(|(addr, _)| *addr)
+                })
+                .flatten();
+            if let Some(victim) = evicted {
+                self.pending.remove(&victim);
+            } else {
+                self.drops.record(DropReason::Policy);
+                return Ok(());
+            }
         }
         self.pending.remove(&address);
-        let mut state =
-            match build_noise_responder(&room_keys.auth_key_psk, self.identity.private_key()) {
-                Ok(state) => state,
-                Err(_) => {
-                    self.drops.record(DropReason::Authentication);
-                    return Ok(());
-                }
-            };
+        let Some(psk) = self.room_keys.as_ref().map(|keys| &keys.auth_key_psk) else {
+            self.drops.record(DropReason::Policy);
+            return Ok(());
+        };
+        let mut state = match build_noise_responder(psk, self.identity.private_key()) {
+            Ok(state) => state,
+            Err(_) => {
+                self.drops.record(DropReason::Authentication);
+                return Ok(());
+            }
+        };
         let mut payload = [0u8; 128];
         if state.read_message(noise_message, &mut payload).is_err() {
             self.drops.record(DropReason::Authentication);

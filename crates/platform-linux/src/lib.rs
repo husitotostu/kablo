@@ -150,10 +150,29 @@ mod linux {
     }
 
     pub fn drop_all_capabilities_and_verify() -> io::Result<()> {
+        set_non_dumpable()?;
         clear_ambient_capabilities()?;
+        drop_bounding_capabilities();
         clear_process_capability_sets()?;
         set_no_new_privileges()?;
         verify_process_capabilities_are_zero()
+    }
+
+    fn set_non_dumpable() -> io::Result<()> {
+        // SAFETY: PR_SET_DUMPABLE accepts scalar flag 0 and no pointers.
+        let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn drop_bounding_capabilities() {
+        // Best-effort drop of bounding set bits (requires CAP_SETPCAP); fails harmlessly if absent.
+        for cap in 0..=63_u64 {
+            // SAFETY: PR_CAPBSET_DROP takes a scalar capability index and no pointers.
+            let _ = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+        }
     }
 
     fn clear_ambient_capabilities() -> io::Result<()> {
@@ -228,6 +247,16 @@ mod linux {
                     format!("{field} is not zero after capability drop"),
                 ));
             }
+        }
+        let no_new_privs = status.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name == "NoNewPrivs").then_some(value.trim())
+        });
+        if no_new_privs != Some("1") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "NoNewPrivs is not enabled after capability drop",
+            ));
         }
         Ok(())
     }

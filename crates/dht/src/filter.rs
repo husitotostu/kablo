@@ -15,7 +15,9 @@ pub fn is_bogon_ipv4(ip: Ipv4Addr) -> bool {
             | (127, _, _)
             | (169, 254, _)
             | (172, 16..=31, _)
+            | (192, 0, 0)
             | (192, 0, 2)
+            | (192, 88, 99)
             | (192, 168, _)
             | (198, 18..=19, _)
             | (198, 51, 100)
@@ -28,12 +30,27 @@ fn is_bogon_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(ipv4) = ip.to_ipv4_mapped() {
         return is_bogon_ipv4(ipv4);
     }
+    let seg = ip.segments();
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001);
+    // IPv4-translated (::ffff:0:0:0/96)
+    let is_v4_translated =
+        seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0;
+    // Discard-only (100::/64) and deprecated site-local (fec0::/10)
+    let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
     ip.is_unspecified()
         || ip.is_loopback()
-        || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
-        || (ip.segments()[0] & 0xff00) == 0xff00
+        || is_nat64
+        || is_v4_translated
+        || is_discard
+        || is_site_local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xff00) == 0xff00
 }
 
 pub fn is_bogon(ip: IpAddr) -> bool {
@@ -44,7 +61,10 @@ pub fn is_bogon(ip: IpAddr) -> bool {
 }
 
 pub fn is_amplification_port(port: u16) -> bool {
-    matches!(port, 53 | 123 | 1900 | 11211)
+    matches!(
+        port,
+        17 | 19 | 53 | 111 | 123 | 137 | 161 | 389 | 500 | 520 | 1434 | 1900 | 5353 | 5683 | 11211
+    )
 }
 
 pub fn is_allowed_candidate(candidate: Candidate, own_address: Option<SocketAddr>) -> bool {
@@ -112,25 +132,34 @@ fn ipv6_subnet(ip: Ipv6Addr) -> [u8; 6] {
 
 pub struct CandidateLimiter {
     global: TokenBucket,
+    subnet_capacity: u32,
+    subnet_refill: u32,
     ipv4: HashMap<[u8; 3], TokenBucket>,
     ipv6: HashMap<[u8; 6], TokenBucket>,
 }
 
 impl CandidateLimiter {
-    pub fn new() -> Self {
+    pub fn with_limits(
+        global_capacity: u32,
+        global_refill: u32,
+        subnet_capacity: u32,
+        subnet_refill: u32,
+    ) -> Self {
         Self {
-            global: TokenBucket::new(32, 32),
+            global: TokenBucket::new(global_capacity, global_refill),
+            subnet_capacity,
+            subnet_refill,
             ipv4: HashMap::new(),
             ipv6: HashMap::new(),
         }
     }
 
+    pub fn new() -> Self {
+        Self::with_limits(32, 32, 8, 8)
+    }
+
     pub fn new_dht_nodes() -> Self {
-        Self {
-            global: TokenBucket::new(128, 64),
-            ipv4: HashMap::new(),
-            ipv6: HashMap::new(),
-        }
+        Self::with_limits(128, 64, 8, 8)
     }
 
     pub fn allow(&mut self, candidate: Candidate, now: Instant) -> bool {
@@ -154,7 +183,9 @@ impl CandidateLimiter {
                 } else {
                     self.ipv4
                         .entry(subnet)
-                        .or_insert_with(|| TokenBucket::new(8, 8))
+                        .or_insert_with(|| {
+                            TokenBucket::new(self.subnet_capacity, self.subnet_refill)
+                        })
                         .try_take(now)
                 }
             }
@@ -167,7 +198,9 @@ impl CandidateLimiter {
                 } else {
                     self.ipv6
                         .entry(subnet)
-                        .or_insert_with(|| TokenBucket::new(8, 8))
+                        .or_insert_with(|| {
+                            TokenBucket::new(self.subnet_capacity, self.subnet_refill)
+                        })
                         .try_take(now)
                 }
             }

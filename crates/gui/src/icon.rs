@@ -11,6 +11,10 @@ pub(crate) fn window_icon() -> egui::IconData {
     }
 }
 
+pub(crate) fn logo_color_image() -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied([ICON_SIZE as usize, ICON_SIZE as usize], ICON_RGBA)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     (ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE)

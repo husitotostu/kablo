@@ -129,7 +129,11 @@ fn unpack_archive_bytes(raw: &[u8], dest_dir: &Path) -> io::Result<()> {
         let data_len = usize::try_from(read_u64_le(raw, &mut cursor)?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "entry size overflow"))?;
         let data = read_slice(raw, &mut cursor, data_len)?;
-        fs::write(dest_dir.join(name), data)?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest_dir.join(name))?;
+        out.write_all(data)?;
     }
 
     for &required in ALLOWED_PACKAGE_FILES {

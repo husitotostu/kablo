@@ -154,18 +154,18 @@ impl EphemeralLru {
     }
 
     fn purge(&mut self, now: Instant) {
-        self.order.retain(|key| {
-            if let Some(seen) = self.entries.get(key) {
-                if now.saturating_duration_since(*seen) >= self.ttl {
-                    self.entries.remove(key);
-                    false
-                } else {
-                    true
+        while let Some(&front) = self.order.front() {
+            match self.entries.get(&front) {
+                Some(&seen) if now.saturating_duration_since(seen) >= self.ttl => {
+                    self.entries.remove(&front);
+                    self.order.pop_front();
                 }
-            } else {
-                false
+                Some(_) => break,
+                None => {
+                    self.order.pop_front();
+                }
             }
-        });
+        }
     }
 }
 

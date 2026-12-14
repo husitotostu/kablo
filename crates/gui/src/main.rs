@@ -6,13 +6,18 @@ mod app;
 mod i18n;
 mod icon;
 mod ipc;
-mod panels;
 mod poller;
 mod presets;
 mod room;
 mod service;
 mod single_instance;
+mod theme;
 mod tray;
+mod ui_header;
+mod ui_peers;
+mod ui_ports;
+mod ui_room;
+mod ui_security;
 
 use app::KabloApp;
 use eframe::egui;
@@ -62,8 +67,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let startup_receiver = start_service_in_background(lang)?;
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([760.0, 620.0])
-        .with_min_inner_size([620.0, 480.0])
+        .with_inner_size([860.0, 640.0])
+        .with_min_inner_size([700.0, 520.0])
         .with_icon(Arc::new(icon::window_icon()));
     #[cfg(target_os = "linux")]
     {
@@ -83,6 +88,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         "Kablo",
         options,
         Box::new(move |cc| {
+            theme::apply_theme(&cc.egui_ctx, theme::ThemeMode::Dark);
+            let logo = cc.egui_ctx.load_texture(
+                "kablo_logo",
+                icon::logo_color_image(),
+                egui::TextureOptions::LINEAR,
+            );
             let tray = TrayMenu::new(cc.egui_ctx.clone(), lang)?;
             single_instance.attach_context(cc.egui_ctx.clone());
             Ok(Box::new(KabloApp::new(
@@ -91,6 +102,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 startup_receiver,
                 cc.egui_ctx.clone(),
                 lang,
+                Some(logo),
             )?))
         }),
     )?;

@@ -2,12 +2,30 @@ use super::Runtime;
 use crate::logging::DropReason;
 use hmac::{Hmac, Mac};
 use kablo_crypto::constant_time_equals;
+use kablo_dht::{Candidate, CandidateLimiter};
 use kablo_protocol::{PacketType, COOKIE_LEN, COOKIE_PAYLOAD_LEN, COOKIE_TAG_LEN, MSG1_LEN};
 use sha2::Sha256;
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+const COOKIE_KEY_ROTATE_INTERVAL: Duration = Duration::from_secs(120);
+
+pub(crate) fn same_subnet(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => {
+            let (xo, yo) = (x.octets(), y.octets());
+            xo[0] == yo[0] && xo[1] == yo[1] && xo[2] == yo[2]
+        }
+        (IpAddr::V6(x), IpAddr::V6(y)) => {
+            let (xs, ys) = (x.segments(), y.segments());
+            xs[0] == ys[0] && xs[1] == ys[1] && xs[2] == ys[2] && xs[3] == ys[3]
+        }
+        _ => false,
+    }
+}
 
 pub fn new_cookie_key() -> io::Result<Zeroizing<[u8; 32]>> {
     use rand_core::{OsRng, RngCore};
@@ -53,6 +71,32 @@ fn cookie_tag(
 }
 
 impl Runtime {
+    pub(crate) fn allow_cookie_challenge(&mut self, address: SocketAddr, now: Instant) -> bool {
+        self.aux
+            .cookie_limiter
+            .get_or_insert_with(|| CandidateLimiter::with_limits(64, 64, 16, 8))
+            .allow(Candidate { address }, now)
+    }
+
+    pub(crate) fn allow_inbound_dh(&mut self, address: SocketAddr, now: Instant) -> bool {
+        self.aux
+            .handshake_limiter
+            .get_or_insert_with(|| CandidateLimiter::with_limits(32, 32, 8, 4))
+            .allow(Candidate { address }, now)
+    }
+
+    pub(crate) fn rotate_cookie_key_if_due(&mut self, now: Instant) {
+        let last = self.aux.cookie_key_rotated_at.get_or_insert(now);
+        if now.saturating_duration_since(*last) < COOKIE_KEY_ROTATE_INTERVAL {
+            return;
+        }
+        if let Ok(fresh) = new_cookie_key() {
+            let previous = std::mem::replace(&mut self.cookie_key, fresh);
+            self.aux.prev_cookie_key = Some(previous);
+            self.aux.cookie_key_rotated_at = Some(now);
+        }
+    }
+
     pub(crate) fn send_cookie_challenge(
         &self,
         address: SocketAddr,
@@ -115,15 +159,17 @@ impl Runtime {
             self.drops.record(DropReason::Malformed);
             return false;
         }
-        let expected_cookie =
-            match cookie_tag(&self.cookie_key, address, timestamp_bytes, noise_message) {
-                Ok(tag) => tag,
-                Err(_) => {
-                    self.drops.record(DropReason::Authentication);
-                    return false;
-                }
-            };
-        if !constant_time_equals(cookie_tag_bytes, &expected_cookie) {
+        let current_matches = cookie_tag(&self.cookie_key, address, timestamp_bytes, noise_message)
+            .map(|expected| constant_time_equals(cookie_tag_bytes, &expected))
+            .unwrap_or(false);
+        let prev_matches = !current_matches
+            && self
+                .aux
+                .prev_cookie_key
+                .as_ref()
+                .and_then(|prev| cookie_tag(prev, address, timestamp_bytes, noise_message).ok())
+                .is_some_and(|expected| constant_time_equals(cookie_tag_bytes, &expected));
+        if !current_matches && !prev_matches {
             self.drops.record(DropReason::Authentication);
             return false;
         }

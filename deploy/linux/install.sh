@@ -79,17 +79,9 @@ polkit.addRule(function(action, subject) {
 EOF
 chmod 0644 /etc/polkit-1/rules.d/50-kablo.rules
 
-# Polkit 0.105 fallback (Ubuntu 22.04, Linux Mint 21, Debian 11) which ignores .rules files.
-if [[ -d /etc/polkit-1/localauthority ]]; then
-    install -d -m 0755 /etc/polkit-1/localauthority/50-local.d
-    cat <<'EOF' > /etc/polkit-1/localauthority/50-local.d/50-kablo.pkla
-[Allow kablo group to manage kablo.service]
-Identity=unix-group:kablo
-Action=org.freedesktop.systemd1.manage-units
-ResultActive=yes
-EOF
-    chmod 0644 /etc/polkit-1/localauthority/50-local.d/50-kablo.pkla
-fi
+# Remove legacy unscoped Polkit 0.105 .pkla rule if present (older .pkla syntax cannot
+# scope to a single systemd unit; Polkit 0.105 hosts fall back to pkexec instead).
+rm -f /etc/polkit-1/localauthority/50-local.d/50-kablo.pkla
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications >/dev/null 2>&1 || true

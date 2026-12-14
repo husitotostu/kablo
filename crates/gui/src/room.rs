@@ -1,8 +1,29 @@
 use crate::i18n::Lang;
+use rand_core::{OsRng, RngCore};
+use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 pub(crate) const MAX_ROOM_NAME_BYTES: usize = 128;
+const PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+pub(crate) fn generate_room_password() -> io::Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new([0u8; 16]);
+    OsRng
+        .try_fill_bytes(&mut *raw)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut out = Zeroizing::new(String::with_capacity(19));
+    for (idx, &byte) in raw.iter().enumerate() {
+        if idx > 0 && idx % 4 == 0 {
+            out.push('-');
+        }
+        let pos = usize::from(byte) % PASSWORD_ALPHABET.len();
+        if let Some(&ch) = PASSWORD_ALPHABET.get(pos) {
+            out.push(char::from(ch));
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoomValidationError {
@@ -251,5 +272,16 @@ mod tests {
         assert!(active_room_password.is_empty());
         assert!(!show_password);
         assert!(exit_requested);
+    }
+
+    #[test]
+    fn generates_strong_unambiguous_room_passwords() -> Result<(), Box<dyn std::error::Error>> {
+        let first = generate_room_password()?;
+        let second = generate_room_password()?;
+        assert_eq!(first.len(), 19);
+        assert!(can_join_room("test-room", &first));
+        assert_ne!(first.as_str(), second.as_str());
+        assert_eq!(first.split('-').count(), 4);
+        Ok(())
     }
 }

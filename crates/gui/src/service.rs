@@ -118,8 +118,27 @@ pub(crate) fn wait_for_socket_closed(socket_path: &Path) {
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_system_binary(candidates: &[&'static str]) -> io::Result<&'static str> {
+    for path in candidates {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "required system binary not found: {}",
+            candidates.join(", ")
+        ),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn is_systemd_service_failed() -> bool {
-    std::process::Command::new("systemctl")
+    let Ok(systemctl) = resolve_system_binary(&["/usr/bin/systemctl", "/bin/systemctl"]) else {
+        return false;
+    };
+    std::process::Command::new(systemctl)
         .args(["is-failed", "--quiet", "kablo.service"])
         .status()
         .is_ok_and(|status| status.success())
@@ -137,7 +156,8 @@ fn ensure_service_available(socket_path: &Path, lang: Lang) -> io::Result<()> {
         }
         EndpointProbe::NotReady => {}
     }
-    let active = std::process::Command::new("systemctl")
+    let systemctl = resolve_system_binary(&["/usr/bin/systemctl", "/bin/systemctl"])?;
+    let active = std::process::Command::new(systemctl)
         .args(["is-active", "--quiet", "kablo.service"])
         .status()?
         .success();
@@ -244,16 +264,16 @@ pub(crate) fn stop_service() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_service_action(action: &str) -> io::Result<()> {
-    run_command("systemctl", &["--no-ask-password", action, "kablo.service"]).or_else(
+    let systemctl = resolve_system_binary(&["/usr/bin/systemctl", "/bin/systemctl"])?;
+    run_command(systemctl, &["--no-ask-password", action, "kablo.service"]).or_else(
         |system_error| {
-            run_command("pkexec", &["systemctl", action, "kablo.service"]).map_err(
-                |privilege_error| {
-                    io::Error::new(
-                        privilege_error.kind(),
-                        format!("{system_error}; pkexec: {privilege_error}"),
-                    )
-                },
-            )
+            let pkexec = resolve_system_binary(&["/usr/bin/pkexec", "/bin/pkexec"])?;
+            run_command(pkexec, &[systemctl, action, "kablo.service"]).map_err(|privilege_error| {
+                io::Error::new(
+                    privilege_error.kind(),
+                    format!("{system_error}; pkexec: {privilege_error}"),
+                )
+            })
         },
     )
 }

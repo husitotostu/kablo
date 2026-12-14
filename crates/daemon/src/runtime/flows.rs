@@ -113,22 +113,32 @@ impl Runtime {
             let fin = (flags & 0x01) != 0;
             if rst && !syn {
                 self.outbound_flows.remove(&flow);
+                self.aux.closing_flows.remove(&flow);
                 return;
             }
             if fin && !syn {
                 if let Some(existing) = self.outbound_flows.get_mut(&flow) {
                     *existing = (*existing).min(now + TCP_FIN_GRACE);
+                    self.aux.closing_flows.insert(flow);
                 }
                 return;
+            }
+            if syn {
+                self.aux.closing_flows.remove(&flow);
             }
         }
         let expires = now + OUTBOUND_FLOW_TTL;
         if let Some(existing) = self.outbound_flows.get_mut(&flow) {
-            *existing = expires;
+            if !self.aux.closing_flows.contains(&flow) {
+                *existing = expires;
+            }
             return;
         }
         if self.outbound_flows.len() >= MAX_OUTBOUND_FLOWS {
             self.outbound_flows.retain(|_, exp| now < *exp);
+            self.aux
+                .closing_flows
+                .retain(|f| self.outbound_flows.contains_key(f));
             if self.outbound_flows.len() >= MAX_OUTBOUND_FLOWS {
                 return;
             }
@@ -213,16 +223,21 @@ impl Runtime {
         if let Some(&expires) = self.outbound_flows.get(&flow) {
             if now >= expires {
                 self.outbound_flows.remove(&flow);
+                self.aux.closing_flows.remove(&flow);
                 return false;
             }
             if reset_flow {
                 self.outbound_flows.remove(&flow);
+                self.aux.closing_flows.remove(&flow);
             } else if fin_flow {
                 if let Some(existing) = self.outbound_flows.get_mut(&flow) {
                     *existing = (*existing).min(now + TCP_FIN_GRACE);
+                    self.aux.closing_flows.insert(flow);
                 }
-            } else if let Some(existing) = self.outbound_flows.get_mut(&flow) {
-                *existing = now + OUTBOUND_FLOW_TTL;
+            } else if !self.aux.closing_flows.contains(&flow) {
+                if let Some(existing) = self.outbound_flows.get_mut(&flow) {
+                    *existing = now + OUTBOUND_FLOW_TTL;
+                }
             }
             return true;
         }

@@ -140,20 +140,6 @@ impl Lang {
         }
     }
 
-    pub(crate) fn fmt_active_room(self, room: &str) -> String {
-        match self {
-            Self::En => format!("Active room: {room}"),
-            Self::Tr => format!("Aktif oda: {room}"),
-        }
-    }
-
-    pub(crate) fn fmt_virtual_ip(self, identity: &str) -> String {
-        match self {
-            Self::En => format!("Virtual IP: {identity}"),
-            Self::Tr => format!("Sanal IP: {identity}"),
-        }
-    }
-
     pub(crate) fn fmt_fingerprint(self, short_fp: &str) -> String {
         match self {
             Self::En => format!("Fingerprint: {short_fp}"),
@@ -189,17 +175,26 @@ impl Lang {
         }
     }
 
-    pub(crate) fn fmt_dht_status(self, state: &str, nodes: usize) -> String {
-        match self {
-            Self::En => format!("DHT: {state} ({nodes} nodes)"),
-            Self::Tr => format!("DHT: {state} ({nodes} düğüm)"),
+    pub(crate) fn fmt_password_progress(self, len: usize, min: usize) -> String {
+        if len >= min {
+            match self {
+                Self::En => format!("Ready ({len} chars)"),
+                Self::Tr => format!("Hazır ({len} karakter)"),
+            }
+        } else {
+            match self {
+                Self::En => format!("{len} / {min} chars minimum"),
+                Self::Tr => format!("En az {len} / {min} karakter"),
+            }
         }
     }
 
-    pub(crate) fn fmt_counter(self, en_label: &str, tr_label: &str, count: u64) -> String {
-        match self {
-            Self::En => format!("{en_label}: {count}"),
-            Self::Tr => format!("{tr_label}: {count}"),
+    pub(crate) fn fmt_peers_summary(self, connected: usize, awaiting: usize) -> String {
+        match (self, awaiting > 0) {
+            (Self::En, true) => format!("{connected} connected · {awaiting} awaiting approval"),
+            (Self::En, false) => format!("{connected} connected"),
+            (Self::Tr, true) => format!("{connected} bağlı · {awaiting} onay bekliyor"),
+            (Self::Tr, false) => format!("{connected} bağlı"),
         }
     }
 }

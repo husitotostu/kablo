@@ -298,15 +298,7 @@ mod windows_service {
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Kablo"));
         kablo_platform_windows::secure_state_directory(&base).ok()?;
         let log_dir = base.join("logs");
-        if let Err(error) = fs::create_dir(&log_dir) {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return None;
-            }
-        }
-        let dir_meta = fs::symlink_metadata(&log_dir).ok()?;
-        if !dir_meta.file_type().is_dir() {
-            return None;
-        }
+        kablo_platform_windows::harden_log_directory(&log_dir).ok()?;
         let log_path = log_dir.join("daemon.log");
         if let Ok(meta) = fs::symlink_metadata(&log_path) {
             if !meta.file_type().is_file() {

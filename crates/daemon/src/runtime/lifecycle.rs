@@ -216,6 +216,7 @@ impl Runtime {
         self.session_addresses.clear();
         self.outbound_flows.clear();
         self.aux.broadcast_flows.clear();
+        self.aux.closing_flows.clear();
         self.aux.active_direct_peer = None;
         self.aux.direct_peer_last_attempt = None;
         self.own_external_addr = None;
@@ -242,6 +243,9 @@ impl Runtime {
         }
         self.outbound_flows
             .retain(|flow, _| flow.peer_ip != peer_ip);
+        self.aux
+            .closing_flows
+            .retain(|flow| flow.peer_ip != peer_ip);
         self.aux
             .broadcast_flows
             .retain(|flow, _| flow.peer_ip != peer_ip);

@@ -13,6 +13,8 @@ mod security;
 #[cfg(windows)]
 mod service_ctl;
 #[cfg(windows)]
+mod sys_paths;
+#[cfg(windows)]
 mod wintun;
 
 use sha2::{Digest, Sha256};
@@ -36,6 +38,7 @@ pub const LOAD_LIBRARY_SEARCH_APPLICATION_DIR_FLAG: u32 = 0x0000_0200;
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32_FLAG: u32 = 0x0000_0800;
 /// Client read/write access mask excluding FILE_CREATE_PIPE_INSTANCE (0x0004), WRITE_DAC, WRITE_OWNER, and DELETE.
 pub const PIPE_CLIENT_ACCESS_MASK: &str = "0x0012019b";
+pub const PIPE_ADMIN_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)";
 pub const PROGRAM_DATA_SDDL: &str = "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
@@ -83,15 +86,34 @@ pub fn is_valid_sid(sid: &str) -> bool {
             .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Validates an individual Windows user account SID (local/AD `S-1-5-21-...` or Entra `S-1-12-1-...`),
+/// rejecting broad well-known group SIDs such as `S-1-1-0` (Everyone) or `S-1-5-32-545` (Users).
+pub fn is_valid_user_sid(sid: &str) -> bool {
+    let rest = sid
+        .strip_prefix("S-1-5-21-")
+        .or_else(|| sid.strip_prefix("S-1-12-1-"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let mut count = 0usize;
+    for part in rest.split('-') {
+        if part.is_empty() || part.len() > 10 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
 pub fn service_sddl_for_sid(sid: &str) -> Option<String> {
-    if !is_valid_sid(sid) {
+    if !is_valid_user_sid(sid) {
         return None;
     }
     Some(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RPWPLC;;;{sid})"))
 }
 
 pub fn pipe_sddl_for_sid(sid: &str) -> Option<String> {
-    if !is_valid_sid(sid) {
+    if !is_valid_user_sid(sid) {
         return None;
     }
     Some(format!(
@@ -168,6 +190,11 @@ pub use security::{secure_program_data_directory, secure_state_directory};
 #[cfg(windows)]
 pub use service_ctl::{install_service, is_service_stopped, start_service, stop_service};
 #[cfg(windows)]
+pub use sys_paths::{
+    create_admin_only_staging_dir, harden_log_directory, system_directory, system_powershell_path,
+    windows_explorer_path,
+};
+#[cfg(windows)]
 pub use wintun::{
     load_verified_wintun, open_or_create_adapter, WintunAdapter, WintunPacketWriter, WintunSession,
 };
@@ -239,6 +266,11 @@ mod tests {
             .as_deref()
             .is_some_and(|s| s.contains("(A;;0x0012019b;;;S-1-5-21-1-2-3-1001)")));
         assert!(pipe_sddl_for_sid("S-1-5-21;bad").is_none());
+        assert!(pipe_sddl_for_sid("S-1-1-0").is_none());
+        assert!(pipe_sddl_for_sid("S-1-5-11").is_none());
+        assert!(pipe_sddl_for_sid("S-1-5-32-545").is_none());
+        assert!(is_valid_user_sid("S-1-12-1-100-200-300-400"));
+        assert!(!PIPE_ADMIN_ONLY_SDDL.contains(";;;IU"));
     }
 
     #[test]

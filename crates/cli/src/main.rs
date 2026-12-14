@@ -108,6 +108,15 @@ fn send_ipc_request(socket_path: &std::path::Path, payload: &[u8]) -> io::Result
             "control socket must be a non-symlink Unix socket with mode 0660",
         ));
     }
+    if socket_path == std::path::Path::new(DEFAULT_SOCKET) && metadata.uid() != 0 {
+        let kablo_gid = kablo_daemon::tun_setup::lookup_group_gid("kablo")?;
+        if metadata.gid() != kablo_gid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system control socket is not owned by root or kablo group",
+            ));
+        }
+    }
     let mut stream = UnixStream::connect(socket_path)?;
     let credentials = credentials_for_socket(&stream)?;
     if !peer_matches_socket_owner(credentials, metadata.uid(), metadata.gid()) {

@@ -48,13 +48,15 @@ pub const COOKIE_PAYLOAD_LEN: usize = COOKIE_LEN - 1;
 pub const COOKIE_TAG_LEN: usize = COOKIE_PAYLOAD_LEN - 8;
 pub const MSG1_COOKIE_PADDING_LEN: usize = MSG1_WITH_COOKIE_LEN - MSG1_LEN - COOKIE_PAYLOAD_LEN;
 
+pub const MAX_TRANSPORT_LEN: usize = 9 + 1360 + 16;
+
 pub fn is_valid_vpn_length(packet_type: u8, len: usize) -> bool {
     match PacketType::from_byte(packet_type) {
         Some(PacketType::Msg1) => len == MSG1_LEN || len == MSG1_WITH_COOKIE_LEN,
         Some(PacketType::Msg2) => len == MSG2_LEN,
         Some(PacketType::Msg3) => len == MSG3_LEN,
         Some(PacketType::Cookie) => len == COOKIE_LEN,
-        Some(PacketType::Transport) => len >= 29,
+        Some(PacketType::Transport) => (29..=MAX_TRANSPORT_LEN).contains(&len),
         None => false,
     }
 }
@@ -78,6 +80,9 @@ mod tests {
         assert!(is_valid_vpn_length(0x01, MSG1_WITH_COOKIE_LEN));
         assert!(!is_valid_vpn_length(0x01, MSG1_LEN - 1));
         assert!(is_valid_vpn_length(0x02, 97));
+        assert!(is_valid_vpn_length(0x04, 29));
+        assert!(is_valid_vpn_length(0x04, MAX_TRANSPORT_LEN));
+        assert!(!is_valid_vpn_length(0x04, MAX_TRANSPORT_LEN + 1));
         assert!(is_valid_vpn_length(0x03, 65));
         assert!(is_valid_vpn_length(0x05, 30));
         assert!(is_valid_vpn_length(0x04, 29));

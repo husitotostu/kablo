@@ -1,10 +1,14 @@
 use crate::security::{
-    current_executable_path, last_error, verify_not_reparse_point, wide_os_string, wide_string,
+    last_error, verify_file_handle_owner_is_privileged, verify_not_reparse_point, wide_os_string,
+    wide_string,
 };
+use crate::sys_paths::current_executable_path;
 use crate::{sha256_matches, WINTUN_DLL_SHA256};
-use std::fs;
-use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,7 +16,9 @@ use windows_sys::Win32::Foundation::{
     FreeLibrary, ERROR_NO_MORE_ITEMS, FARPROC, HANDLE, HMODULE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -242,7 +248,22 @@ pub fn load_verified_wintun() -> io::Result<HMODULE> {
             "Wintun DLL path must be a regular file",
         ));
     }
-    let bytes = fs::read(&dll_path)?;
+    // Pin wintun.dll with FILE_SHARE_READ only (blocking concurrent write/delete/rename)
+    // across SHA-256 verification and LoadLibraryExW to close the TOCTOU window.
+    let mut locked_dll = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&dll_path)?;
+    if !locked_dll.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Wintun DLL path must be a regular file",
+        ));
+    }
+    verify_file_handle_owner_is_privileged(locked_dll.as_raw_handle() as HANDLE)?;
+    let mut bytes = Vec::new();
+    locked_dll.read_to_end(&mut bytes)?;
     if !sha256_matches(&bytes, &WINTUN_DLL_SHA256) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -250,7 +271,7 @@ pub fn load_verified_wintun() -> io::Result<HMODULE> {
         ));
     }
     let path = wide_os_string(dll_path.as_os_str());
-    // SAFETY: `path` is an absolute verified non-reparse path in the locked application directory,
+    // SAFETY: `path` is pinned read-only by `locked_dll`, verified non-reparse and SHA-256 matched,
     // and LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 blocks PATH/CWD hijack.
     let module = unsafe {
         LoadLibraryExW(
@@ -259,6 +280,7 @@ pub fn load_verified_wintun() -> io::Result<HMODULE> {
             LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     };
+    drop(locked_dll);
     if module.is_null() {
         return Err(last_error());
     }

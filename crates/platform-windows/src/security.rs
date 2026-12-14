@@ -1,10 +1,8 @@
-use crate::{is_valid_sid, PROGRAM_DATA_SDDL};
-use std::ffi::{c_void, OsStr, OsString};
-use std::fs::OpenOptions;
-use std::io::{self, Read};
+use crate::PROGRAM_DATA_SDDL;
+use std::ffi::{c_void, OsStr};
+use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -25,7 +23,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const TOKEN_BUFFER_MIN: usize = 1024;
@@ -58,6 +55,10 @@ impl SecurityDescriptor {
             return Err(last_error());
         }
         Ok(Self(descriptor))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0
     }
 }
 
@@ -139,6 +140,15 @@ pub fn secure_state_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn apply_sddl_to_path(
+    path: &Path,
+    expect_directory: bool,
+    sddl: &str,
+) -> io::Result<()> {
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+    apply_descriptor_to_handle(path, expect_directory, &descriptor)
+}
+
 fn apply_descriptor_to_handle(
     path: &Path,
     expect_directory: bool,
@@ -213,7 +223,9 @@ fn apply_descriptor_to_handle(
     {
         return Err(last_error());
     }
-    // SAFETY: handle is pinned to the verified non-reparse object; sets protected DACL (and owner when running as SYSTEM).
+    if !is_system {
+        verify_file_handle_owner_is_privileged(handle.0)?;
+    }
     let (sec_info, owner_ptr) = if is_system {
         (
             OWNER_SECURITY_INFORMATION
@@ -245,13 +257,21 @@ fn apply_descriptor_to_handle(
 }
 
 pub(crate) fn verify_handle_owner_is_privileged(handle: HANDLE) -> io::Result<()> {
+    verify_object_owner_is_privileged(handle, SE_KERNEL_OBJECT)
+}
+
+pub(crate) fn verify_file_handle_owner_is_privileged(handle: HANDLE) -> io::Result<()> {
+    verify_object_owner_is_privileged(handle, SE_FILE_OBJECT)
+}
+
+fn verify_object_owner_is_privileged(handle: HANDLE, object_type: i32) -> io::Result<()> {
     let mut owner_sid = null_mut();
     let mut sd = null_mut();
-    // SAFETY: handle is an open kernel/pipe handle; output pointers are writable.
+    // SAFETY: handle is an open kernel/file handle; output pointers are writable.
     let status = unsafe {
         GetSecurityInfo(
             handle,
-            SE_KERNEL_OBJECT,
+            object_type,
             OWNER_SECURITY_INFORMATION,
             &mut owner_sid,
             null_mut(),
@@ -267,7 +287,7 @@ pub(crate) fn verify_handle_owner_is_privileged(handle: HANDLE) -> io::Result<()
     if owner_sid.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Named Pipe owner SID is unavailable",
+            "object owner SID is unavailable",
         ));
     }
     let mut sid_wide = null_mut();
@@ -287,23 +307,9 @@ pub(crate) fn verify_handle_owner_is_privileged(handle: HANDLE) -> io::Result<()
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Named Pipe server is not owned by SYSTEM or Administrators",
+            "object is not owned by SYSTEM or Administrators",
         ))
     }
-}
-
-pub(crate) fn read_allowed_pipe_sid() -> Option<String> {
-    let program_data = std::env::var_os("ProgramData")?;
-    let path = PathBuf::from(program_data).join("Kablo").join("owner.sid");
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let mut content = String::new();
-    file.take(128).read_to_string(&mut content).ok()?;
-    let trimmed = content.trim();
-    is_valid_sid(trimmed).then(|| trimmed.to_string())
 }
 
 pub(crate) fn current_user_sid() -> io::Result<String> {
@@ -370,18 +376,6 @@ unsafe fn wide_ptr_to_string(pointer: *const u16) -> io::Result<String> {
     // SAFETY: pointer covers `length` UTF-16 code units before NUL.
     String::from_utf16(unsafe { std::slice::from_raw_parts(pointer, length) })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-pub(crate) fn current_executable_path() -> io::Result<PathBuf> {
-    let mut buffer = vec![0u16; 32768];
-    let capacity = u32::try_from(buffer.len()).map_err(io::Error::other)?;
-    // SAFETY: buffer is writable and has `capacity` UTF-16 code units.
-    let length = unsafe { GetModuleFileNameW(null_mut(), buffer.as_mut_ptr(), capacity) };
-    if length == 0 || length as usize >= buffer.len() {
-        return Err(last_error());
-    }
-    buffer.truncate(length as usize);
-    Ok(PathBuf::from(OsString::from_wide(&buffer)))
 }
 
 pub(crate) fn wide_string(value: &str) -> Vec<u16> {

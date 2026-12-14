@@ -107,10 +107,6 @@ impl Runtime {
             .pending
             .remove(&address)
             .ok_or_else(|| io::Error::other("pending handshake disappeared"))?;
-        if self.seen_ephemerals.seen(pending.ephemeral, Instant::now()) {
-            self.drops.record(DropReason::Replay);
-            return Ok(());
-        }
         let Some(psk) = self.room_keys.as_ref().map(|keys| &keys.auth_key_psk) else {
             self.drops.record(DropReason::Policy);
             return Ok(());
@@ -119,6 +115,26 @@ impl Runtime {
             self.drops.record(DropReason::Authentication);
             return Ok(());
         };
+        // Reject revoked/colliding static keys before inserting into seen_ephemerals so a revoked
+        // or colliding PSK holder cannot fill the global ephemeral replay LRU and lock out peers.
+        let rejected_before_lru = match self.peers.lock() {
+            Ok(peers) => {
+                let fp = crate::storage::fingerprint_for(&keys.public_key);
+                let state = peers.trust_state(&fp);
+                state == Some(TrustState::Revoked)
+                    || (state != Some(TrustState::Trusted)
+                        && peers.has_trusted_ip_collision(keys.peer_ip, &fp))
+            }
+            Err(_) => return Err(io::Error::other("peer storage lock poisoned").into()),
+        };
+        if rejected_before_lru {
+            self.drops.record(DropReason::Policy);
+            return Ok(());
+        }
+        if self.seen_ephemerals.seen(pending.ephemeral, Instant::now()) {
+            self.drops.record(DropReason::Replay);
+            return Ok(());
+        }
         let _ = self.install_session_keys(keys, address)?;
         Ok(())
     }
@@ -138,21 +154,28 @@ impl Runtime {
             self.drops.record(DropReason::Policy);
             return Ok(false);
         }
-        let (peer, trust_revision, trusted_collision) = match self.peers.lock() {
-            Ok(mut peers) => match peers.remember(public_key) {
-                Ok(peer) => {
-                    let collision = peer.state != TrustState::Trusted
-                        && peers.has_trusted_ip_collision(peer_ip, &peer.fingerprint);
-                    (peer, peers_revision(), collision)
-                }
-                Err(_) => {
+        let (peer, trust_revision) = match self.peers.lock() {
+            Ok(mut peers) => {
+                let fp = crate::storage::fingerprint_for(&public_key);
+                let existing_state = peers.trust_state(&fp);
+                if existing_state == Some(TrustState::Revoked)
+                    || (existing_state != Some(TrustState::Trusted)
+                        && peers.has_trusted_ip_collision(peer_ip, &fp))
+                {
                     self.drops.record(DropReason::Policy);
                     return Ok(false);
                 }
-            },
+                match peers.remember(public_key) {
+                    Ok(peer) => (peer, peers_revision()),
+                    Err(_) => {
+                        self.drops.record(DropReason::Policy);
+                        return Ok(false);
+                    }
+                }
+            }
             Err(_) => return Err(io::Error::other("peer storage lock poisoned").into()),
         };
-        if peer.state == TrustState::Revoked || trusted_collision {
+        if peer.state == TrustState::Revoked {
             self.drops.record(DropReason::Policy);
             return Ok(false);
         }

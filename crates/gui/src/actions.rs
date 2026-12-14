@@ -87,7 +87,7 @@ impl KabloApp {
                     )
                     .to_string(),
             );
-            self.room_copy_status = None;
+            self.clear_copy_feedback("room_invite");
             return;
         }
         let room_name = match validate_room_credentials(&self.room_name, &self.password) {
@@ -95,7 +95,7 @@ impl KabloApp {
             Err(error) => {
                 clear_secret_buffer(&mut self.active_room_password);
                 self.error = Some(error.message(self.lang).to_string());
-                self.room_copy_status = None;
+                self.clear_copy_feedback("room_invite");
                 return;
             }
         };
@@ -116,7 +116,7 @@ impl KabloApp {
                     clear_secret_buffer(&mut self.password);
                     clear_secret_buffer(&mut self.active_room_password);
                     self.show_password = false;
-                    self.room_copy_status = None;
+                    self.clear_copy_feedback("room_invite");
                     return;
                 }
             }
@@ -125,8 +125,9 @@ impl KabloApp {
         let active_candidate = Zeroizing::new(password.as_str().to_owned());
         clear_secret_buffer(&mut self.password);
         clear_secret_buffer(&mut self.active_room_password);
+        self.clear_password_widget_state();
         self.show_password = false;
-        self.room_copy_status = None;
+        self.clear_copy_feedback("room_invite");
         self.error = None;
         let socket_path = PathBuf::from(&self.socket_path);
         let ctx = self.ctx.clone();
@@ -160,8 +161,10 @@ impl KabloApp {
 
     pub(crate) fn leave_room(&mut self) {
         clear_secret_buffer(&mut self.active_room_password);
+        self.clear_password_widget_state();
+        self.clear_clipboard_secret_if_active();
         self.show_password = false;
-        self.room_copy_status = None;
+        self.clear_copy_feedback("room_invite");
         if matches!(
             self.send(ControlRequest::LeaveRoom),
             Some(ControlResponse::Ok)

@@ -158,12 +158,20 @@ impl NoiseKeypair {
     }
 }
 
+fn noise_params() -> Result<snow::params::NoiseParams, snow::Error> {
+    static PARAMS: std::sync::OnceLock<snow::params::NoiseParams> = std::sync::OnceLock::new();
+    if let Some(params) = PARAMS.get() {
+        return Ok(params.clone());
+    }
+    let parsed: snow::params::NoiseParams = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s".parse()?;
+    Ok(PARAMS.get_or_init(|| parsed).clone())
+}
+
 pub fn build_noise_initiator(
     psk: &[u8; 32],
     static_private: &[u8],
 ) -> Result<snow::HandshakeState, snow::Error> {
-    let params: snow::params::NoiseParams = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s".parse()?;
-    snow::Builder::new(params)
+    snow::Builder::new(noise_params()?)
         .local_private_key(static_private)?
         .psk(3, psk)?
         .build_initiator()
@@ -173,8 +181,7 @@ pub fn build_noise_responder(
     psk: &[u8; 32],
     static_private: &[u8],
 ) -> Result<snow::HandshakeState, snow::Error> {
-    let params: snow::params::NoiseParams = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s".parse()?;
-    snow::Builder::new(params)
+    snow::Builder::new(noise_params()?)
         .local_private_key(static_private)?
         .psk(3, psk)?
         .build_responder()

@@ -10,7 +10,7 @@ use kablo_platform_linux::supplementary_groups_for_socket;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 fn test_dir(prefix: &str) -> io::Result<PathBuf> {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-    fs::create_dir(&path)?;
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
     Ok(path)
 }
 

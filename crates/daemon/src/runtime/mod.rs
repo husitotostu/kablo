@@ -129,10 +129,16 @@ pub struct PendingHandshake {
 #[derive(Default)]
 pub struct RuntimeAux {
     pub broadcast_flows: HashMap<OutboundFlow, Instant>,
+    pub closing_flows: std::collections::HashSet<OutboundFlow>,
     pub active_direct_peer: Option<SocketAddr>,
     pub direct_peer_last_attempt: Option<Instant>,
     pub socket_dual_stack: OnceLock<bool>,
     pub tun_in_flight: Option<Arc<AtomicUsize>>,
+    pub roam_limiter: Option<CandidateLimiter>,
+    pub cookie_limiter: Option<CandidateLimiter>,
+    pub handshake_limiter: Option<CandidateLimiter>,
+    pub prev_cookie_key: Option<Zeroizing<[u8; 32]>>,
+    pub cookie_key_rotated_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -15,7 +15,10 @@ fn main() {
 #[cfg(windows)]
 mod windows_setup {
     use kablo_platform_windows::sfx::extract_verified_sfx_payload;
-    use kablo_platform_windows::{detect_user_locale, is_valid_sid};
+    use kablo_platform_windows::{
+        create_admin_only_staging_dir, detect_user_locale, is_valid_user_sid, system_directory,
+        system_powershell_path, windows_explorer_path,
+    };
     use std::ffi::OsStr;
     use std::fs;
     use std::mem::{size_of, zeroed};
@@ -23,8 +26,7 @@ mod windows_setup {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::ptr::{null, null_mut};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_CANCELLED, HANDLE, HLOCAL,
     };
@@ -65,7 +67,7 @@ mod windows_setup {
                 report_error(opts.silent, tr, msg);
                 return 1;
             }
-            let sid = opts.desktop_sid.clone().or_else(current_user_sid);
+            let sid = current_user_sid();
             match relaunch_elevated(sid.as_deref(), opts.silent, opts.no_launch) {
                 Ok(code) => return code,
                 Err(true) => return 1,
@@ -83,7 +85,7 @@ mod windows_setup {
 
         let target_sid = opts
             .desktop_sid
-            .filter(|sid| is_valid_sid(sid))
+            .filter(|sid| opts.elevated_attempt && is_valid_user_sid(sid))
             .or_else(current_user_sid);
 
         match install_elevated(target_sid.as_deref()) {
@@ -115,7 +117,7 @@ mod windows_setup {
                 "--elevated" => opts.elevated_attempt = true,
                 "--desktop-user-sid" => {
                     if let Some(sid) = args.next() {
-                        if is_valid_sid(&sid) {
+                        if is_valid_user_sid(&sid) {
                             opts.desktop_sid = Some(sid);
                         }
                     }
@@ -129,7 +131,8 @@ mod windows_setup {
     fn install_elevated(desktop_sid: Option<&str>) -> Result<(), String> {
         let exe_path =
             std::env::current_exe().map_err(|e| format!("failed to locate setup binary: {e}"))?;
-        let temp_dir = unique_temp_dir();
+        let temp_dir = create_admin_only_staging_dir("kablo-setup")
+            .map_err(|e| format!("failed to create secure staging directory: {e}"))?;
         let result = run_extracted_installer(&exe_path, &temp_dir, desktop_sid);
         let _ = fs::remove_dir_all(&temp_dir);
         result
@@ -143,10 +146,13 @@ mod windows_setup {
         extract_verified_sfx_payload(exe_path, temp_dir)
             .map_err(|e| format!("failed to extract Kablo package: {e}"))?;
 
+        let powershell = system_powershell_path()
+            .map_err(|e| format!("failed to resolve System32 PowerShell: {e}"))?;
         let script_path = temp_dir.join("install.ps1");
         let log_path = temp_dir.join("install.log");
-        let mut cmd = Command::new("powershell.exe");
-        cmd.arg("-NoProfile")
+        let mut cmd = Command::new(&powershell);
+        cmd.current_dir(temp_dir)
+            .arg("-NoProfile")
             .arg("-ExecutionPolicy")
             .arg("Bypass")
             .arg("-File")
@@ -184,14 +190,6 @@ mod windows_setup {
         }
     }
 
-    fn unique_temp_dir() -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("kablo-setup-{}-{nanos}", std::process::id()))
-    }
-
     fn show_success_dialog(tr: bool, no_launch: bool) {
         let title = if tr { "Kablo Kurulumu" } else { "Kablo Setup" };
         if no_launch {
@@ -219,7 +217,9 @@ mod windows_setup {
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
         let gui_path = program_files.join("Kablo").join("kablo-gui.exe");
         if gui_path.is_file() {
-            let _ = Command::new("explorer.exe").arg(&gui_path).spawn();
+            if let Ok(explorer) = windows_explorer_path() {
+                let _ = Command::new(explorer).arg(&gui_path).spawn();
+            }
         }
     }
 
@@ -327,7 +327,7 @@ mod windows_setup {
         let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide_sid, len) });
         // SAFETY: frees the buffer allocated by ConvertSidToStringSidW.
         unsafe { LocalFree(wide_sid as HLOCAL) };
-        is_valid_sid(&sid).then_some(sid)
+        is_valid_user_sid(&sid).then_some(sid)
     }
 
     fn relaunch_elevated(
@@ -336,6 +336,7 @@ mod windows_setup {
         no_launch: bool,
     ) -> Result<i32, bool> {
         let exe = std::env::current_exe().map_err(|_| false)?;
+        let sys_dir = system_directory().map_err(|_| false)?;
         let mut params = String::from("--elevated");
         if silent {
             params.push_str(" --silent");
@@ -343,7 +344,7 @@ mod windows_setup {
         if no_launch {
             params.push_str(" --no-launch");
         }
-        if let Some(sid) = desktop_sid.filter(|s| is_valid_sid(s)) {
+        if let Some(sid) = desktop_sid.filter(|s| is_valid_user_sid(s)) {
             params.push_str(" --desktop-user-sid ");
             params.push_str(sid);
         }
@@ -351,6 +352,7 @@ mod windows_setup {
         let verb_w = to_wide(OsStr::new("runas"));
         let file_w = to_wide(exe.as_os_str());
         let params_w = to_wide(OsStr::new(&params));
+        let dir_w = to_wide(sys_dir.as_os_str());
 
         // SAFETY: zero-initializing SHELLEXECUTEINFOW is valid before setting cbSize and fields.
         let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
@@ -359,7 +361,7 @@ mod windows_setup {
         info.lpVerb = verb_w.as_ptr();
         info.lpFile = file_w.as_ptr();
         info.lpParameters = params_w.as_ptr();
-        info.lpDirectory = null();
+        info.lpDirectory = dir_w.as_ptr();
         info.nShow = SW_SHOWNORMAL;
 
         // SAFETY: all wide-string pointers remain alive until ShellExecuteExW returns.

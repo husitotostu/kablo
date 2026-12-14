@@ -67,7 +67,7 @@ if errorlevel 1 exit /b 1
 copy /y "deploy\windows\kablo.ico" "release\windows\kablo.ico" >nul
 if errorlevel 1 exit /b 1
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "deploy\windows\pack-setup.ps1" -StubPath "target\%PROFILE%\kablo-setup.exe" -PackageDirectory "release\windows" -OutputPath "dist\kablo-windows-x86_64-setup.exe"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "deploy\windows\pack-setup.ps1" -StubPath "target\%PROFILE%\kablo-setup.exe" -PackageDirectory "release\windows" -OutputPath "dist\kablo-windows-x86_64-setup.exe"
 if errorlevel 1 exit /b %errorlevel%
 
 echo Built Windows (%PROFILE%) in release\windows\ (install.bat) + dist\kablo-windows-x86_64-setup.exe

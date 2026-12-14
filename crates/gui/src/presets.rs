@@ -1,4 +1,5 @@
 use crate::i18n::Lang;
+use crate::theme::Palette;
 use eframe::egui;
 use kablo_daemon::control::DaemonStatus;
 
@@ -44,36 +45,50 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn rtt_badge(rtt_ms: u32) -> (String, egui::Color32) {
-    let color = if rtt_ms < 60 {
-        egui::Color32::from_rgb(90, 210, 120)
+pub(crate) fn rtt_badge(rtt_ms: u32, p: Palette) -> (String, egui::Color32, egui::Color32) {
+    let (fg, bg) = if rtt_ms < 60 {
+        (p.accent, p.accent_bg)
     } else if rtt_ms <= 150 {
-        egui::Color32::from_rgb(240, 200, 70)
+        (p.warn, p.warn_bg)
     } else {
-        egui::Color32::from_rgb(240, 110, 110)
+        (p.danger, p.danger_bg)
     };
-    (format!("{rtt_ms} ms"), color)
+    (format!("{rtt_ms} ms"), fg, bg)
 }
 
-pub(crate) fn peer_state_badge(state: &str, lang: Lang) -> (&'static str, egui::Color32) {
+pub(crate) fn peer_state_badge(
+    state: &str,
+    lang: Lang,
+    p: Palette,
+) -> (&'static str, egui::Color32, egui::Color32) {
     match state {
-        "connected" => (
-            lang.pick("Connected", "Bağlı"),
-            egui::Color32::from_rgb(90, 210, 120),
-        ),
+        "connected" => (lang.pick("Connected", "Bağlı"), p.accent, p.accent_bg),
         "awaiting" => (
             lang.pick("Awaiting Approval", "Onay Bekliyor"),
-            egui::Color32::from_rgb(240, 200, 70),
+            p.warn,
+            p.warn_bg,
         ),
-        "blocked" => (
-            lang.pick("Blocked", "Engelli"),
-            egui::Color32::from_rgb(240, 110, 110),
+        "blocked" => (lang.pick("Blocked", "Engelli"), p.danger, p.danger_bg),
+        "offline" => (
+            lang.pick("Offline", "Çevrimdışı"),
+            p.neutral_badge,
+            p.neutral_badge_bg,
         ),
-        "offline" => (lang.pick("Offline", "Çevrimdışı"), egui::Color32::GRAY),
         _ => (
             lang.pick("Offline (Untrusted)", "Çevrimdışı (Onaysız)"),
-            egui::Color32::GRAY,
+            p.neutral_badge,
+            p.neutral_badge_bg,
         ),
+    }
+}
+
+pub(crate) fn ports_tab_label(status: Option<&DaemonStatus>, lang: Lang) -> String {
+    let base = lang.pick("Game Ports", "Oyun Portları");
+    let count = status.map_or(0, |s| s.allowed_tcp.len() + s.allowed_udp.len());
+    if count > 0 {
+        format!("{base} ({count})")
+    } else {
+        base.to_string()
     }
 }
 

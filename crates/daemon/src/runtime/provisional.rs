@@ -44,14 +44,18 @@ pub(crate) fn derive_session_keys(
     let mut material = Zeroizing::new([0u8; 64]);
     hkdf.expand(b"kablo data-plane key v1", &mut *material)
         .map_err(|_| io::Error::other("data key derivation failed"))?;
-    let first =
-        <[u8; 32]>::try_from(material.get(..32).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing first data key")
-        })?)?;
-    let second =
-        <[u8; 32]>::try_from(material.get(32..64).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing second data key")
-        })?)?;
+    let mut first = Zeroizing::new([0u8; 32]);
+    let mut second = Zeroizing::new([0u8; 32]);
+    first.copy_from_slice(
+        material
+            .get(..32)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing first data key"))?,
+    );
+    second.copy_from_slice(
+        material
+            .get(32..64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing second data key"))?,
+    );
     let (inbound_key, outbound_key) = if state.is_initiator() {
         (second, first)
     } else {
@@ -60,8 +64,8 @@ pub(crate) fn derive_session_keys(
     Ok(Some(DerivedSessionKeys {
         public_key,
         peer_ip,
-        inbound_key: Zeroizing::new(inbound_key),
-        outbound_key: Zeroizing::new(outbound_key),
+        inbound_key,
+        outbound_key,
     }))
 }
 
@@ -159,9 +163,9 @@ impl Runtime {
         };
         let cipher = ChaCha20Poly1305::new_from_slice(provisional.inbound_key.as_ref())
             .map_err(|_| io::Error::other("invalid provisional inbound key"))?;
-        let mut probe = ciphertext.to_vec();
+        let mut probe = Zeroizing::new(ciphertext.to_vec());
         if cipher
-            .decrypt_in_place(Nonce::from_slice(nonce), aad, &mut probe)
+            .decrypt_in_place(Nonce::from_slice(nonce), aad, &mut *probe)
             .is_err()
         {
             return Ok(None);
@@ -189,8 +193,24 @@ impl Runtime {
         frame: &TransportFrame<'_>,
         plaintext: &mut [u8],
     ) -> Option<Ipv4Addr> {
+        let roam_ok = self
+            .aux
+            .roam_limiter
+            .get_or_insert_with(|| kablo_dht::CandidateLimiter::with_limits(8, 8, 2, 2))
+            .allow(
+                kablo_dht::Candidate {
+                    address: frame.address,
+                },
+                frame.now,
+            );
+        if !roam_ok {
+            return None;
+        }
         let mut matched_ip = None;
         for (&peer_ip, session) in &self.sessions {
+            if session.trust_state != Some(TrustState::Trusted) {
+                continue;
+            }
             plaintext.copy_from_slice(frame.ct_body);
             if session
                 .inbound_cipher

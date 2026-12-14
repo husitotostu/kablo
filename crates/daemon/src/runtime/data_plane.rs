@@ -171,10 +171,10 @@ impl Runtime {
                 self.drops.record(DropReason::Policy);
                 return Ok(());
             };
+            let is_broadcast_dest = destination == Ipv4Addr::new(10, 99, 255, 255)
+                || destination == Ipv4Addr::BROADCAST;
             if source != session.peer_ip
-                || !(destination == self.local_ip
-                    || destination == Ipv4Addr::new(10, 99, 255, 255)
-                    || destination == Ipv4Addr::BROADCAST)
+                || !(destination == self.local_ip || (is_broadcast_dest && protocol == 17))
                 || !virtual_ipv4_source_allowed(source, session.peer_ip)
             {
                 self.drops.record(DropReason::Policy);

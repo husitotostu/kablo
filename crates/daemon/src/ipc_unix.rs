@@ -6,7 +6,7 @@ use crate::ipc_protocol::{
 use crate::storage::{IdentityStore, KnownPeers};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -178,6 +178,15 @@ pub fn install_unix_socket_with_mode(socket_path: &Path, mode: u32) -> io::Resul
             "IPC socket parent is not a real directory",
         ));
     }
+    let daemon_uid = fs::metadata("/proc/self")?.uid();
+    if (parent_meta.uid() != daemon_uid && parent_meta.uid() != 0)
+        || (parent_meta.permissions().mode() & 0o022 != 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC socket parent directory must be owned by daemon/root and not group/world-writable",
+        ));
+    }
     remove_stale_unix_socket(socket_path)?;
 
     // Bind and chmod inside a private 0700 staging directory before publishing via
@@ -293,7 +302,7 @@ mod tests {
         let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let parent =
             std::env::temp_dir().join(format!("{prefix}-{}-{sequence}", std::process::id()));
-        fs::create_dir(&parent)?;
+        DirBuilder::new().mode(0o700).create(&parent)?;
         Ok(parent)
     }
 

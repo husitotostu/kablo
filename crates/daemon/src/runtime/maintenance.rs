@@ -74,6 +74,7 @@ impl Runtime {
         if self.room_keys.is_none() {
             return Ok(());
         }
+        self.rotate_cookie_key_if_due(now);
         self.retry_pending_and_direct_peer(now);
         self.send_periodic_session_control(now)?;
         self.initiate_due_rekeys(now);
@@ -86,11 +87,12 @@ impl Runtime {
             .iter_mut()
             .filter_map(|(&addr, pending)| {
                 let due = pending.initiator
-                    && pending.cookie_retries == 0
                     && now.saturating_duration_since(pending.last_retransmit)
                         >= PENDING_RETRANSMIT_AFTER;
                 if due {
                     pending.last_retransmit = now;
+                    pending.cookie_retries = 0;
+                    pending.last_cookie = None;
                     Some((addr, pending.first_message))
                 } else {
                     None

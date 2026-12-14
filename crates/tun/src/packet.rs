@@ -94,7 +94,7 @@ pub fn clamp_tcp_mss_options(options: &mut [u8], mss: u16) -> bool {
     clamp_tcp_mss_options_delta(options, mss).is_some()
 }
 
-fn clamp_tcp_mss_options_delta(options: &mut [u8], mss: u16) -> Option<(u16, u16)> {
+fn clamp_tcp_mss_options_delta(options: &mut [u8], mss: u16) -> Option<(u16, u16, bool)> {
     let mut position = 0;
     while let Some(&kind) = options.get(position) {
         if kind == 0 {
@@ -115,7 +115,7 @@ fn clamp_tcp_mss_options_delta(options: &mut [u8], mss: u16) -> Option<(u16, u16
             let current = u16::from_be_bytes(<[u8; 2]>::try_from(&*target).ok()?);
             if current > mss {
                 target.copy_from_slice(&mss.to_be_bytes());
-                return Some((current, mss));
+                return Some((current, mss, mss_start % 2 != 0));
             }
         }
         position = end;
@@ -151,11 +151,16 @@ fn clamp_tcp_mss_inner(packet: &mut [u8]) -> Option<()> {
         return None;
     }
     let options = packet.get_mut(ihl.checked_add(20)?..tcp_end)?;
-    let (old_mss, new_mss) = clamp_tcp_mss_options_delta(options, mss_target)?;
+    let (old_mss, new_mss, odd_aligned) = clamp_tcp_mss_options_delta(options, mss_target)?;
+    let (old_word, new_word) = if odd_aligned {
+        (old_mss.swap_bytes(), new_mss.swap_bytes())
+    } else {
+        (old_mss, new_mss)
+    };
     let checksum_start = ihl.checked_add(16)?;
     let checksum_field = packet.get_mut(checksum_start..checksum_start.checked_add(2)?)?;
     let existing = u16::from_be_bytes(<[u8; 2]>::try_from(&*checksum_field).ok()?);
-    let updated = rfc1624_update_checksum(existing, old_mss, new_mss);
+    let updated = rfc1624_update_checksum(existing, old_word, new_word);
     checksum_field.copy_from_slice(&updated.to_be_bytes());
     Some(())
 }
@@ -334,6 +339,36 @@ mod tests {
                 .map(u16::from_be_bytes),
             Some(MSS_TARGET_IPV6)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn clamps_odd_aligned_tcp_mss_with_valid_checksum() -> Result<(), Box<dyn std::error::Error>> {
+        let mut packet = ipv4_packet([10, 99, 0, 1], [10, 99, 0, 2], 6).to_vec();
+        packet.resize(48, 0);
+        packet
+            .get_mut(2..4)
+            .ok_or("missing total length")?
+            .copy_from_slice(&48u16.to_be_bytes());
+        *packet.get_mut(32).ok_or("missing TCP data offset")? = 0x70;
+        *packet.get_mut(33).ok_or("missing TCP flags")? = 0x02;
+        // Single NOP places MSS option at odd offset (mss_start = 3 within TCP options).
+        packet
+            .get_mut(40..48)
+            .ok_or("missing TCP options")?
+            .copy_from_slice(&[1, 2, 4, 0x05, 0xb4, 1, 1, 0]);
+        let initial = tcp_checksum(&packet, 20).ok_or("initial checksum")?;
+        packet
+            .get_mut(36..38)
+            .ok_or("missing checksum")?
+            .copy_from_slice(&initial.to_be_bytes());
+        assert!(clamp_tcp_mss(&mut packet));
+        let updated = packet
+            .get(36..38)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_be_bytes);
+        packet.get_mut(36..38).ok_or("missing checksum")?.fill(0);
+        assert_eq!(updated, tcp_checksum(&packet, 20));
         Ok(())
     }
 
