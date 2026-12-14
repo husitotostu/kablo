@@ -47,8 +47,9 @@ All `./build` commands (defaults to fast thin-LTO builds; use `./build release` 
 
 ### Install & Uninstall
 
-- **Install:** Double-click `release\windows\setup.bat` (prompts for UAC, locks `%ProgramFiles%\Kablo` and `%ProgramData%\Kablo` ACLs, records the installing user SID for per-user Named Pipe access, downloads and SHA-256-verifies `wintun.dll`, registers `KabloService` as Manual, adds the UDP `51820` inbound firewall rule for `kablo-daemon.exe`, and creates a Start Menu shortcut).
-- **Uninstall:** Double-click `release\windows\uninstall.bat` (preserves `%ProgramData%\Kablo`).
+- **Single-file installer (recommended):** Double-click `dist\kablo-windows-x86_64-setup.exe` (self-verifying SHA-256 installer with UAC elevation, Start Menu shortcut, Settings → Installed Apps registration, and one-click Kablo launch). Supports `--silent` for automated installs.
+- **Unpacked folder install:** Double-click `release\windows\install.bat` (prompts for UAC, locks `%ProgramFiles%\Kablo` and `%ProgramData%\Kablo` ACLs, records the installing user SID for per-user Named Pipe access, downloads and SHA-256-verifies `wintun.dll`, registers `KabloService` as Manual, adds the UDP inbound firewall rule for `kablo-daemon.exe`, registers in Installed Apps, and creates a Start Menu shortcut).
+- **Uninstall:** Uninstall from **Windows Settings → Installed Apps**, run `kablo uninstall`, or double-click `release\windows\uninstall.bat` (preserves `%ProgramData%\Kablo`).
 
 ---
 

@@ -1,20 +1,15 @@
-use kablo_dht::{is_allowed_candidate, is_valid_bep42_node_id, Candidate, DhtNode, MAX_DHT_NODES};
+use kablo_dht::{is_valid_bep42_node_id, DhtNode, MAX_DHT_NODES};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub use super::dht_store::{load_dht_cache, persist_dht_cache};
+
 pub const DHT_NODE_TTL: Duration = Duration::from_secs(30 * 60);
-const MAX_CACHE_BYTES: u64 = 64 * 1024;
 const MAX_DHT_NODES_PER_SUBNET: usize = 8;
 const MAX_VERIFIED_DHT_NODES: usize = (MAX_DHT_NODES * 3) / 4;
-static CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn dht_node_id(public_key: &[u8; 32]) -> io::Result<[u8; 20]> {
     let digest = Sha256::digest(public_key);
@@ -34,78 +29,6 @@ pub fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
     }
 }
 
-pub fn load_dht_cache(state_dir: &Path) -> io::Result<Vec<DhtNode>> {
-    let path = state_dir.join("dht_nodes.cache");
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let link_meta = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        if !link_meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "DHT node cache is not a regular file",
-            ));
-        }
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let metadata = file.metadata()?;
-    #[cfg(unix)]
-    let mode_ok = metadata.permissions().mode() & 0o7777 == 0o600;
-    #[cfg(not(unix))]
-    let mode_ok = true;
-    if !metadata.is_file() || !mode_ok || metadata.len() > MAX_CACHE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DHT node cache is not a private bounded regular file",
-        ));
-    }
-    let mut content = String::new();
-    file.take(MAX_CACHE_BYTES + 1)
-        .read_to_string(&mut content)?;
-    if content.len() as u64 > MAX_CACHE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DHT node cache exceeds maximum size",
-        ));
-    }
-    let mut nodes = Vec::new();
-    for line in content.lines().take(MAX_DHT_NODES / 2) {
-        let Ok(address) = line.parse::<SocketAddr>() else {
-            continue;
-        };
-        let address = normalize_socket_addr(address);
-        let Some(candidate) = Candidate::new(address) else {
-            continue;
-        };
-        if is_allowed_candidate(candidate, None) {
-            add_dht_node(
-                &mut nodes,
-                DhtNode {
-                    id: [0u8; 20],
-                    address,
-                    last_seen: Instant::now(),
-                    verified: false,
-                },
-            );
-        }
-    }
-    Ok(nodes)
-}
-
 pub fn xor_distance(left: &[u8; 20], right: &[u8; 20]) -> [u8; 20] {
     let mut distance = [0u8; 20];
     for ((out, a), b) in distance.iter_mut().zip(left.iter()).zip(right.iter()) {
@@ -115,13 +38,24 @@ pub fn xor_distance(left: &[u8; 20], right: &[u8; 20]) -> [u8; 20] {
 }
 
 pub fn add_dht_node(nodes: &mut Vec<DhtNode>, node: DhtNode) -> bool {
-    add_dht_node_for_target(nodes, node, None)
+    add_dht_node_for_targets(nodes, node, &[])
 }
 
 pub fn add_dht_node_for_target(
     nodes: &mut Vec<DhtNode>,
-    mut node: DhtNode,
+    node: DhtNode,
     target: Option<&[u8; 20]>,
+) -> bool {
+    match target {
+        Some(id) => add_dht_node_for_targets(nodes, node, std::slice::from_ref(id)),
+        None => add_dht_node_for_targets(nodes, node, &[]),
+    }
+}
+
+pub fn add_dht_node_for_targets(
+    nodes: &mut Vec<DhtNode>,
+    mut node: DhtNode,
+    targets: &[[u8; 20]],
 ) -> bool {
     node.address = normalize_socket_addr(node.address);
     if let Some(existing_index) = nodes
@@ -147,7 +81,7 @@ pub fn add_dht_node_for_target(
             existing.verified = true;
         }
         if !was_verified {
-            enforce_verified_cap(nodes, target);
+            enforce_verified_cap(nodes, targets);
         }
         return false;
     }
@@ -177,14 +111,14 @@ pub fn add_dht_node_for_target(
             .map(|(index, _)| index);
         if let Some(index) = stale_verified {
             nodes.remove(index);
-        } else if let Some(target_id) = target.filter(|_| node.id != [0u8; 20]) {
-            let incoming_rank = dht_node_rank(&node, target_id);
+        } else if !targets.is_empty() && node.id != [0u8; 20] {
+            let incoming_rank = dht_node_rank_any(&node, targets);
             let worst_verified = nodes
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| entry.verified)
-                .max_by_key(|(_, entry)| dht_node_rank(entry, target_id))
-                .map(|(index, entry)| (index, dht_node_rank(entry, target_id)));
+                .max_by_key(|(_, entry)| dht_node_rank_any(entry, targets))
+                .map(|(index, entry)| (index, dht_node_rank_any(entry, targets)));
             match worst_verified {
                 Some((worst_index, worst_rank)) if incoming_rank < worst_rank => {
                     nodes.remove(worst_index);
@@ -205,16 +139,16 @@ pub fn add_dht_node_for_target(
         if let Some(stale_index) = oldest_stale {
             nodes.remove(stale_index);
         } else if !node.verified {
-            let Some(target_id) = target.filter(|_| node.id != [0u8; 20]) else {
+            if targets.is_empty() || node.id == [0u8; 20] {
                 return false;
-            };
-            let incoming_rank = dht_node_rank(&node, target_id);
+            }
+            let incoming_rank = dht_node_rank_any(&node, targets);
             let worst_unverified = nodes
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| !entry.verified)
-                .max_by_key(|(_, entry)| dht_node_rank(entry, target_id))
-                .map(|(index, entry)| (index, dht_node_rank(entry, target_id)));
+                .max_by_key(|(_, entry)| dht_node_rank_any(entry, targets))
+                .map(|(index, entry)| (index, dht_node_rank_any(entry, targets)));
             match worst_unverified {
                 Some((worst_index, worst_rank)) if incoming_rank < worst_rank => {
                     nodes.remove(worst_index);
@@ -240,14 +174,14 @@ pub fn add_dht_node_for_target(
     true
 }
 
-fn enforce_verified_cap(nodes: &mut Vec<DhtNode>, target: Option<&[u8; 20]>) {
+fn enforce_verified_cap(nodes: &mut Vec<DhtNode>, targets: &[[u8; 20]]) {
     while nodes.iter().filter(|entry| entry.verified).count() > MAX_VERIFIED_DHT_NODES {
-        let victim = if let Some(target_id) = target {
+        let victim = if !targets.is_empty() {
             nodes
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| entry.verified)
-                .max_by_key(|(_, entry)| dht_node_rank(entry, target_id))
+                .max_by_key(|(_, entry)| dht_node_rank_any(entry, targets))
                 .map(|(index, _)| index)
         } else {
             nodes
@@ -269,6 +203,19 @@ fn dht_node_rank(node: &DhtNode, target: &[u8; 20]) -> (u8, u8, [u8; 20]) {
         u8::from(node.id == [0u8; 20]),
         u8::from(!is_valid_bep42_node_id(node.address.ip(), &node.id)),
         xor_distance(&node.id, target),
+    )
+}
+
+fn dht_node_rank_any(node: &DhtNode, targets: &[[u8; 20]]) -> (u8, u8, [u8; 20]) {
+    let min_dist = targets
+        .iter()
+        .map(|target| xor_distance(&node.id, target))
+        .min()
+        .unwrap_or([0xff; 20]);
+    (
+        u8::from(node.id == [0u8; 20]),
+        u8::from(!is_valid_bep42_node_id(node.address.ip(), &node.id)),
+        min_dist,
     )
 }
 
@@ -300,7 +247,13 @@ pub(crate) fn closest_dht_addresses(
     limit: usize,
     in_flight: &HashSet<SocketAddr>,
 ) -> Vec<SocketAddr> {
-    let mut verified: Vec<_> = nodes.iter().filter(|node| node.verified).collect();
+    let mut verified: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.verified && !in_flight.contains(&node.address))
+        .collect();
+    if verified.is_empty() {
+        verified = nodes.iter().filter(|node| node.verified).collect();
+    }
     let mut unverified: Vec<_> = nodes
         .iter()
         .filter(|node| !node.verified && !in_flight.contains(&node.address))
@@ -340,49 +293,4 @@ pub(crate) fn closest_dht_addresses(
         take_diverse(&unverified, limit - selected.len(), &mut selected);
     }
     selected
-}
-
-pub fn persist_dht_cache(state_dir: &Path, dht_nodes: &[DhtNode]) -> io::Result<()> {
-    let path = state_dir.join("dht_nodes.cache");
-    let (temporary, mut file) = create_unique_cache_temp(state_dir)?;
-    let write_result = (|| -> io::Result<()> {
-        for node in dht_nodes.iter().filter(|node| node.verified) {
-            writeln!(file, "{}", node.address)?;
-        }
-        file.sync_all()?;
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temporary, &path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn create_unique_cache_temp(state_dir: &Path) -> io::Result<(std::path::PathBuf, fs::File)> {
-    for _ in 0..16 {
-        let seq = CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary =
-            state_dir.join(format!(".dht_nodes.cache.tmp.{}.{seq}", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        match options.open(&temporary) {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique DHT cache temp file",
-    ))
 }

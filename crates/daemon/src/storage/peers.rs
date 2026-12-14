@@ -245,10 +245,11 @@ fn parse_peer_records(contents: &str) -> Result<BTreeMap<String, PeerRecord>, St
     Ok(records)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::IdentityStore;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use x25519_dalek::{PublicKey, StaticSecret};
@@ -270,6 +271,7 @@ mod tests {
         let identity = IdentityStore::open(&state_dir)?;
         let peer_key = PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes();
         let mut peers = KnownPeers::open(&state_dir)?;
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(state_dir.join("known_peers"))?
                 .permissions()

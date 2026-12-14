@@ -8,12 +8,13 @@ use std::os::fd::{AsRawFd, RawFd};
 const IFF_TUN: u16 = 0x0001;
 const IFF_NO_PI: u16 = 0x1000;
 const IFF_TUN_EXCL: u16 = 0x8000;
-const TUNSETIFF: libc::c_ulong = 0x400454CA;
+const TUNSETIFF: libc::Ioctl = 0x4004_54CA as libc::Ioctl;
 
 #[repr(C)]
 struct IfReq {
     name: [libc::c_char; libc::IFNAMSIZ],
-    ifr_ifru: [u8; 24],
+    flags: u16,
+    _pad: [u8; std::mem::size_of::<libc::ifreq>() - libc::IFNAMSIZ - 2],
 }
 
 pub struct TunDevice {
@@ -28,7 +29,8 @@ impl TunDevice {
             .open("/dev/net/tun")?;
         let mut request = IfReq {
             name: [0; libc::IFNAMSIZ],
-            ifr_ifru: [0; 24],
+            flags: IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL,
+            _pad: [0; std::mem::size_of::<libc::ifreq>() - libc::IFNAMSIZ - 2],
         };
         let bytes = name.to_bytes();
         if bytes.len() >= request.name.len() {
@@ -40,13 +42,8 @@ impl TunDevice {
             };
             *slot = *byte as libc::c_char;
         }
-        let flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
-        let Some(flag_bytes) = request.ifr_ifru.get_mut(0..2) else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        flag_bytes.copy_from_slice(&flags.to_ne_bytes());
 
-        // SAFETY: the fd is open and request is a valid IfReq buffer for TUNSETIFF.
+        // SAFETY: the fd is open and request is a valid ifreq-sized buffer for TUNSETIFF.
         let result =
             unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut request as *mut IfReq) };
         if result < 0 {

@@ -11,7 +11,7 @@ pub(crate) const DEFAULT_SOCKET: &str = "/run/kablo/gui.sock";
 #[cfg(windows)]
 pub(crate) const DEFAULT_SOCKET: &str = kablo_platform_windows::GUI_PIPE_NAME;
 
-pub(crate) const EXIT_IPC_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const EXIT_IPC_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(target_os = "linux")]
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(windows)]
@@ -24,6 +24,33 @@ enum EndpointProbe {
     Ready,
     NotReady,
     PermissionDenied,
+}
+
+pub(crate) fn spawn_shutdown_worker(
+    socket_path: std::path::PathBuf,
+    ctx: eframe::egui::Context,
+) -> io::Result<Receiver<io::Result<()>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("kablo-service-stop".to_string())
+        .spawn(move || {
+            let result = execute_shutdown_sequence(
+                |request| {
+                    crate::ipc::request_daemon_with_timeout(
+                        &socket_path,
+                        &request,
+                        EXIT_IPC_TIMEOUT,
+                    )
+                },
+                || wait_for_socket_closed(&socket_path),
+                stop_service,
+            );
+            if let Err(error) = sender.send(result) {
+                eprintln!("Kablo service stop result could not be delivered: {error}");
+            }
+            ctx.request_repaint();
+        })?;
+    Ok(receiver)
 }
 
 pub(crate) fn start_service_in_background(lang: Lang) -> io::Result<Receiver<io::Result<()>>> {
@@ -187,7 +214,7 @@ where
     S: FnMut() -> io::Result<()>,
 {
     if let Err(error) = send(ControlRequest::LeaveRoom) {
-        eprintln!("Kablo odadan ayrılamadı: {error}");
+        eprintln!("Kablo could not leave room before exit: {error}");
     }
     match send(ControlRequest::ShutdownIfIdle) {
         Ok(ControlResponse::Ok) => {
@@ -195,11 +222,11 @@ where
             Ok(())
         }
         Ok(other) => {
-            eprintln!("Kablo daemon idle shutdown reddedildi: {other:?}");
+            eprintln!("Kablo daemon rejected idle shutdown: {other:?}");
             fallback_stop()
         }
         Err(error) => {
-            eprintln!("Kablo daemon idle shutdown isteği başarısız: {error}");
+            eprintln!("Kablo daemon idle shutdown request failed: {error}");
             fallback_stop()
         }
     }
@@ -217,14 +244,18 @@ pub(crate) fn stop_service() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_service_action(action: &str) -> io::Result<()> {
-    run_command("systemctl", &[action, "kablo.service"]).or_else(|system_error| {
-        run_command("pkexec", &["systemctl", action, "kablo.service"]).map_err(|privilege_error| {
-            io::Error::new(
-                privilege_error.kind(),
-                format!("{system_error}; pkexec: {privilege_error}"),
+    run_command("systemctl", &["--no-ask-password", action, "kablo.service"]).or_else(
+        |system_error| {
+            run_command("pkexec", &["systemctl", action, "kablo.service"]).map_err(
+                |privilege_error| {
+                    io::Error::new(
+                        privilege_error.kind(),
+                        format!("{system_error}; pkexec: {privilege_error}"),
+                    )
+                },
             )
-        })
-    })
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]

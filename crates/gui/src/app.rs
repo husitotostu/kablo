@@ -1,23 +1,23 @@
+use crate::actions::JoinOutcome;
 use crate::i18n::Lang;
-use crate::ipc::request_daemon_with_timeout;
 use crate::poller::{repaint_interval, PollUpdate, StatusPoller};
-use crate::room::{clear_all_room_secrets, clear_secret_buffer};
-use crate::service::{
-    execute_shutdown_sequence, stop_service, wait_for_socket_closed, DEFAULT_SOCKET,
-    EXIT_IPC_TIMEOUT,
+use crate::room::{
+    begin_exit, clear_all_room_secrets, clear_secret_buffer, should_cancel_close,
+    should_hide_on_close,
 };
+use crate::service::{spawn_shutdown_worker, DEFAULT_SOCKET};
 use crate::single_instance::SingleInstance;
 use crate::tray::{TrayAction, TrayMenu};
 use eframe::egui;
 use kablo_daemon::control::DaemonStatus;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub(crate) struct KabloApp {
+    pub(crate) ctx: egui::Context,
     pub(crate) tray: TrayMenu,
     pub(crate) single_instance: SingleInstance,
     pub(crate) poller: StatusPoller,
@@ -29,8 +29,11 @@ pub(crate) struct KabloApp {
     pub(crate) show_password: bool,
     pub(crate) status: Option<DaemonStatus>,
     pub(crate) error: Option<String>,
+    pub(crate) poll_error: Option<String>,
     pub(crate) room_copy_status: Option<(String, Instant)>,
     pub(crate) startup_receiver: Option<Receiver<io::Result<()>>>,
+    pub(crate) startup_succeeded: bool,
+    pub(crate) join_receiver: Option<Receiver<JoinOutcome>>,
     pub(crate) shutdown_receiver: Option<Receiver<io::Result<()>>>,
     pub(crate) stop_after_startup: bool,
     pub(crate) tab: usize,
@@ -54,8 +57,9 @@ impl KabloApp {
         lang: Lang,
     ) -> io::Result<Self> {
         let socket_path = DEFAULT_SOCKET.to_string();
-        let poller = StatusPoller::spawn(PathBuf::from(&socket_path), ctx)?;
+        let poller = StatusPoller::spawn(PathBuf::from(&socket_path), ctx.clone())?;
         Ok(Self {
+            ctx,
             tray,
             single_instance,
             poller,
@@ -67,8 +71,11 @@ impl KabloApp {
             show_password: false,
             status: None,
             error: None,
+            poll_error: None,
             room_copy_status: None,
             startup_receiver: Some(startup_receiver),
+            startup_succeeded: false,
+            join_receiver: None,
             shutdown_receiver: None,
             stop_after_startup: false,
             tab: 0,
@@ -97,6 +104,12 @@ impl KabloApp {
         self.window_visible = visible;
         self.poller.set_visible(visible);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            #[cfg(windows)]
+            let _ = kablo_platform_windows::show_own_window_by_title("Kablo");
+        }
     }
 
     pub(crate) fn request_exit(&mut self, ctx: &egui::Context) {
@@ -111,12 +124,17 @@ impl KabloApp {
             &mut self.exit_requested,
         );
         self.room_copy_status = None;
+        self.exit_started_at = Some(Instant::now());
         if !self.window_visible {
             self.set_window_visible(ctx, true);
         }
         if self.startup_receiver.is_some() {
             self.stop_after_startup = true;
             ctx.request_repaint();
+            return;
+        }
+        if !self.startup_succeeded && self.status.is_none() {
+            self.finish_exit(ctx);
             return;
         }
         self.start_shutdown_worker(ctx);
@@ -134,26 +152,12 @@ impl KabloApp {
 
     fn start_shutdown_worker(&mut self, ctx: &egui::Context) {
         self.exit_started_at = Some(Instant::now());
-        let path = Path::new(&self.socket_path).to_path_buf();
-        let worker_ctx = ctx.clone();
-        let (sender, receiver) = mpsc::channel();
-        self.shutdown_receiver = Some(receiver);
-        let spawn_result = thread::Builder::new()
-            .name("kablo-service-stop".to_string())
-            .spawn(move || {
-                let result = execute_shutdown_sequence(
-                    |request| request_daemon_with_timeout(&path, &request, EXIT_IPC_TIMEOUT),
-                    || wait_for_socket_closed(&path),
-                    stop_service,
-                );
-                if let Err(error) = sender.send(result) {
-                    eprintln!("Kablo service stop result could not be delivered: {error}");
-                }
-                worker_ctx.request_repaint();
-            });
-        if let Err(error) = spawn_result {
-            eprintln!("Kablo servisi kapatma iş parçacığı başlatılamadı: {error}");
-            self.finish_exit(ctx);
+        match spawn_shutdown_worker(PathBuf::from(&self.socket_path), ctx.clone()) {
+            Ok(receiver) => self.shutdown_receiver = Some(receiver),
+            Err(error) => {
+                eprintln!("Kablo service stop worker failed to start: {error}");
+                self.finish_exit(ctx);
+            }
         }
     }
 
@@ -163,6 +167,7 @@ impl KabloApp {
             match receiver.try_recv() {
                 Ok(Ok(())) => {
                     self.startup_receiver = None;
+                    self.startup_succeeded = true;
                     if !self.exit_requested && !self.stop_after_startup {
                         self.poller.set_enabled(true);
                     }
@@ -181,11 +186,14 @@ impl KabloApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.startup_receiver = None;
-                    let msg = self.lang.pick(
-                        "Kablo service startup task ended unexpectedly.",
-                        "Kablo servisi başlatma işlemi sonlandı.",
+                    self.error = Some(
+                        self.lang
+                            .pick(
+                                "Kablo service startup task ended unexpectedly.",
+                                "Kablo servisi başlatma işlemi sonlandı.",
+                            )
+                            .to_string(),
                     );
-                    self.error = Some(msg.to_string());
                     startup_finished = true;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -193,21 +201,22 @@ impl KabloApp {
         }
         if startup_finished && self.stop_after_startup {
             self.stop_after_startup = false;
-            self.start_shutdown_worker(ctx);
+            if self.startup_succeeded {
+                self.start_shutdown_worker(ctx);
+            } else {
+                self.finish_exit(ctx);
+            }
             ctx.request_repaint();
         }
-
         if let Some(receiver) = self.shutdown_receiver.as_ref() {
             match receiver.try_recv() {
-                Ok(Ok(())) => {
-                    self.finish_exit(ctx);
-                }
-                Ok(Err(error)) => {
-                    eprintln!("Kablo servisi durdurulurken hata oluştu: {error}");
+                Ok(Ok(())) => self.finish_exit(ctx),
+                Ok(Err(err)) => {
+                    eprintln!("Kablo service stop failed: {err}");
                     self.finish_exit(ctx);
                 }
                 Err(TryRecvError::Disconnected) => {
-                    eprintln!("Kablo servisi kapatma iş parçacığı beklenmedik şekilde sonlandı.");
+                    eprintln!("Kablo service stop worker ended unexpectedly.");
                     self.finish_exit(ctx);
                 }
                 Err(TryRecvError::Empty) => {}
@@ -222,23 +231,26 @@ impl eframe::App for KabloApp {
             let elapsed = started.elapsed();
             if self.service_stopped && elapsed >= Duration::from_millis(1500) {
                 self.wipe_secrets();
+                self.single_instance.cleanup();
                 std::process::exit(0);
             }
-            if !self.service_stopped
-                && !self.stop_after_startup
-                && elapsed >= Duration::from_secs(5)
-            {
+            if !self.service_stopped && elapsed >= Duration::from_secs(5) {
+                self.stop_after_startup = false;
                 self.finish_exit(ctx);
             }
         }
         if self.single_instance.poll_focus_request() {
             self.set_window_visible(ctx, true);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if let Some(action) = self.tray.poll() {
             match action {
                 TrayAction::ToggleVisibility => {
-                    self.set_window_visible(ctx, !self.window_visible);
+                    #[cfg(windows)]
+                    let minimized = kablo_platform_windows::is_own_window_minimized("Kablo");
+                    #[cfg(not(windows))]
+                    let minimized = false;
+                    let show = !self.window_visible || minimized;
+                    self.set_window_visible(ctx, show);
                 }
                 TrayAction::Exit => {
                     ctx.request_repaint();
@@ -247,6 +259,7 @@ impl eframe::App for KabloApp {
             }
         }
         self.poll_service_tasks(ctx);
+        self.poll_join_task();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if should_cancel_close(close_requested, self.exit_requested, self.service_stopped) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -255,21 +268,23 @@ impl eframe::App for KabloApp {
             self.set_window_visible(ctx, false);
         }
         if self.exit_requested {
+            let heading = if self.stop_after_startup {
+                self.lang.pick(
+                    "Service will stop once startup completes",
+                    "Servis başlatma tamamlanınca durdurulacak",
+                )
+            } else {
+                self.lang.pick("Stopping service", "Servis durduruluyor")
+            };
+            let detail = self.lang.pick(
+                "Safely stopping the network service before exiting.",
+                "Kablo kapanmadan önce ağ servisi güvenli şekilde durduruluyor.",
+            );
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.heading(if self.stop_after_startup {
-                        self.lang.pick(
-                            "Service will stop once startup completes",
-                            "Servis başlatma tamamlanınca durdurulacak",
-                        )
-                    } else {
-                        self.lang.pick("Stopping service", "Servis durduruluyor")
-                    });
+                    ui.heading(heading);
                     ui.spinner();
-                    ui.label(self.lang.pick(
-                        "Safely stopping the network service before exiting.",
-                        "Kablo kapanmadan önce ağ servisi güvenli şekilde durduruluyor.",
-                    ));
+                    ui.label(detail);
                 });
             });
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -278,16 +293,16 @@ impl eframe::App for KabloApp {
         if let Some(update) = self.poller.drain_latest() {
             match update {
                 PollUpdate::Status(status) => {
-                    if status.room_name.is_none() {
+                    if status.room_name.is_none() && self.join_receiver.is_none() {
                         clear_secret_buffer(&mut self.active_room_password);
                     }
                     self.status = Some(*status);
-                    self.error = None;
+                    self.poll_error = None;
                 }
                 PollUpdate::Error(message) => {
                     clear_secret_buffer(&mut self.active_room_password);
                     self.status = None;
-                    self.error = Some(message);
+                    self.poll_error = Some(message);
                 }
             }
         }
@@ -316,7 +331,7 @@ impl eframe::App for KabloApp {
                 2 => self.ports_panel(ui),
                 _ => self.security_panel(ui),
             }
-            if let Some(error) = &self.error {
+            if let Some(error) = self.error.as_deref().or(self.poll_error.as_deref()) {
                 ui.separator();
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
@@ -324,7 +339,7 @@ impl eframe::App for KabloApp {
         if let Some(delay) = repaint_interval(
             self.window_visible,
             self.exit_requested,
-            self.startup_receiver.is_some(),
+            self.startup_receiver.is_some() || self.join_receiver.is_some(),
         ) {
             ctx.request_repaint_after(delay);
         }
@@ -344,55 +359,5 @@ impl eframe::App for KabloApp {
 impl Drop for KabloApp {
     fn drop(&mut self) {
         self.wipe_secrets();
-    }
-}
-
-fn begin_exit(
-    password: &mut Zeroizing<String>,
-    active_room_password: &mut Zeroizing<String>,
-    show_password: &mut bool,
-    exit_requested: &mut bool,
-) {
-    clear_all_room_secrets(password, active_room_password, show_password);
-    *exit_requested = true;
-}
-
-fn should_hide_on_close(close_requested: bool, exit_requested: bool) -> bool {
-    close_requested && !exit_requested
-}
-
-fn should_cancel_close(close_requested: bool, exit_requested: bool, service_stopped: bool) -> bool {
-    close_requested && exit_requested && !service_stopped
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_close_hides_but_explicit_exit_is_not_cancelled() {
-        assert!(should_hide_on_close(true, false));
-        assert!(!should_hide_on_close(true, true));
-        assert!(!should_hide_on_close(false, false));
-        assert!(should_cancel_close(true, true, false));
-        assert!(!should_cancel_close(true, true, true));
-    }
-
-    #[test]
-    fn begin_exit_wipes_room_secrets_and_sets_exit_flag() {
-        let mut password = Zeroizing::new("room password".to_string());
-        let mut active_room_password = Zeroizing::new("active room password".to_string());
-        let mut show_password = true;
-        let mut exit_requested = false;
-        begin_exit(
-            &mut password,
-            &mut active_room_password,
-            &mut show_password,
-            &mut exit_requested,
-        );
-        assert!(password.is_empty());
-        assert!(active_room_password.is_empty());
-        assert!(!show_password);
-        assert!(exit_requested);
     }
 }

@@ -179,7 +179,11 @@ pub(crate) fn read_password(fd: i32) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut password = Zeroizing::new(Vec::with_capacity(256));
     let mut chunk = Zeroizing::new([0u8; 256]);
     loop {
-        let read_count = read(fd, &mut *chunk).map_err(io::Error::other)?;
+        let read_count = match read(fd, &mut *chunk) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::other(error)),
+        };
         if read_count == 0 {
             break;
         }

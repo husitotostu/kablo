@@ -4,18 +4,59 @@
 mod windows_service {
     use std::ffi::c_void;
     use std::fs::{self, File, OpenOptions};
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, NO_ERROR};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
+
+    struct JobGuard(HANDLE);
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            // SAFETY: JobGuard exclusively owns a valid Win32 Job handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn create_kill_on_close_job() -> Option<JobGuard> {
+        // SAFETY: creates an unnamed Win32 Job Object with default security attributes.
+        let handle = unsafe { CreateJobObjectW(null(), null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let guard = JobGuard(handle);
+        let mut info = unsafe { zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: info is properly initialized with matching size and class.
+        let ok = unsafe {
+            SetInformationJobObject(
+                guard.0,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        (ok != 0).then_some(guard)
+    }
 
     const SERVICE_NAME: &[u16] = &[
         b'K' as u16,
@@ -93,16 +134,40 @@ mod windows_service {
                 command.stdout(Stdio::null()).stderr(Stdio::null());
             }
         }
-        let child = match command.spawn() {
+        let _job = create_kill_on_close_job();
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(_) => {
                 report_status(handle, SERVICE_STOPPED, 1);
                 return;
             }
         };
+        if let Some(job) = _job.as_ref() {
+            // SAFETY: job.0 and child handle are valid Win32 kernel handles; ensures daemon cannot outlive service host.
+            let _ = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+        }
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ready_deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    report_status(handle, SERVICE_STOPPED, 1);
+                    STATUS_HANDLE.store(null_mut(), Ordering::Release);
+                    return;
+                }
+                Ok(None) => {
+                    if kablo_platform_windows::is_local_pipe_available(
+                        kablo_platform_windows::GUI_PIPE_NAME,
+                    ) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
         match CHILD.get_or_init(|| Mutex::new(None)).lock() {
             Ok(mut slot) => *slot = Some(child),
             Err(_) => {
+                let _ = child.kill();
                 report_status(handle, SERVICE_STOPPED, 1);
                 return;
             }
@@ -143,7 +208,7 @@ mod windows_service {
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
-        if control != SERVICE_CONTROL_STOP {
+        if control != SERVICE_CONTROL_STOP && control != SERVICE_CONTROL_SHUTDOWN {
             return NO_ERROR;
         }
         STOP_REQUESTED.store(true, Ordering::Release);
@@ -156,7 +221,13 @@ mod windows_service {
             match slot.lock() {
                 Ok(mut child) => {
                     if let Some(child) = child.as_mut() {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            return NO_ERROR;
+                        }
                         if let Err(error) = child.kill() {
+                            if matches!(child.try_wait(), Ok(Some(_))) {
+                                return NO_ERROR;
+                            }
                             return error
                                 .raw_os_error()
                                 .and_then(|code| u32::try_from(code).ok())
@@ -201,7 +272,7 @@ mod windows_service {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: if state == SERVICE_RUNNING {
-                SERVICE_ACCEPT_STOP
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
             } else {
                 0
             },

@@ -318,9 +318,6 @@ impl Runtime {
             if session.pending_ping.is_some() {
                 session.missed_pings = session.missed_pings.saturating_add(1);
             }
-            if session.rtt_ms.is_none() && session.missed_pings >= 2 {
-                return Ok(());
-            }
             session.pending_ping = Some((token, now));
             session.last_ping_sent = Some(now);
         }

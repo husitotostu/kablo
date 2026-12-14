@@ -75,9 +75,9 @@ verify_elf_hardening() {
     fi
 
     local elf_hdr elf_prog elf_dyn
-    elf_hdr="$(readelf -h "${bin}")"
-    elf_prog="$(readelf -lW "${bin}")"
-    elf_dyn="$(readelf -d "${bin}")"
+    elf_hdr="$(LC_ALL=C readelf -h "${bin}")"
+    elf_prog="$(LC_ALL=C readelf -lW "${bin}")"
+    elf_dyn="$(LC_ALL=C readelf -d "${bin}")"
 
     if ! printf '%s\n' "${elf_hdr}" | grep -qE 'Type:[[:space:]]+DYN' \
         || ! printf '%s\n' "${elf_dyn}" | grep -qE 'FLAGS_1.*PIE'; then
@@ -344,7 +344,7 @@ for bin_name in kablo kablo-daemon kablo-gui; do
         continue
     fi
     ldd_rc=0
-    ldd_out="$(ldd "${bin_path}" 2>&1)" || ldd_rc=$?
+    ldd_out="$(LC_ALL=C ldd "${bin_path}" 2>&1)" || ldd_rc=$?
     if [[ "${ldd_rc}" -ne 0 ]] || printf '%s\n' "${ldd_out}" | grep -qE "not found|version ['\`]GLIBC_"; then
         echo "ERROR: Library/GLIBC incompatibility in ${bin_name}:" >&2
         printf '%s\n' "${ldd_out}" | grep -E "not found|version ['\`]GLIBC_" >&2 || printf '%s\n' "${ldd_out}" >&2

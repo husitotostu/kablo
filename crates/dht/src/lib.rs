@@ -51,7 +51,8 @@ pub use filter::{
     CandidateLimiter, TokenBucket,
 };
 pub use krpc::{
-    announce_peer_request, extract_response_nodes, extract_response_peers, extract_response_token,
-    find_node_request, get_peers_request, parse_compact_ipv4_peers, parse_compact_ipv6_peers,
-    parse_compact_nodes_ipv4, parse_compact_nodes_ipv6,
+    announce_peer_request, announce_peer_request_with_port, extract_response_nodes,
+    extract_response_peers, extract_response_token, find_node_request, get_peers_request,
+    parse_compact_ipv4_peers, parse_compact_ipv6_peers, parse_compact_nodes_ipv4,
+    parse_compact_nodes_ipv6,
 };

@@ -207,7 +207,7 @@ fn validate_response(response: &str) -> io::Result<()> {
             }
         }
         _ if header.starts_with("FINGERPRINT\t") => {
-            let fingerprint = header.trim_start_matches("FINGERPRINT\t");
+            let fingerprint = header.strip_prefix("FINGERPRINT\t").unwrap_or_default();
             if !valid_fingerprint(fingerprint) || lines.next().is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -216,7 +216,7 @@ fn validate_response(response: &str) -> io::Result<()> {
             }
         }
         _ if header.starts_with("ERROR\t") => {
-            let reason = header.trim_start_matches("ERROR\t");
+            let reason = header.strip_prefix("ERROR\t").unwrap_or_default();
             if !matches!(
                 reason,
                 "invalid" | "unauthorized" | "not_found" | "storage_error"

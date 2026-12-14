@@ -2,7 +2,8 @@ use crate::{is_valid_tun_address, is_valid_tun_mtu, TUN_NETWORK, TUN_PREFIX_LENG
 use std::io;
 use std::mem::zeroed;
 use std::net::Ipv4Addr;
-use windows_sys::Win32::Foundation::ERROR_OBJECT_ALREADY_EXISTS;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
     InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, SetIpInterfaceEntry,
@@ -36,9 +37,17 @@ fn ip_error(op: &str, code: u32) -> io::Error {
 fn set_ipv4_mtu(luid: NET_LUID_LH, mtu: u32) -> io::Result<()> {
     // SAFETY: preserves existing forwarding, router discovery, and DNS settings on the interface.
     let mut row = unsafe { zeroed::<MIB_IPINTERFACE_ROW>() };
-    row.Family = AF_INET;
-    row.InterfaceLuid = luid;
-    let result = unsafe { GetIpInterfaceEntry(&mut row) };
+    let mut result = ERROR_NOT_FOUND;
+    for attempt in 0..20u8 {
+        row = unsafe { zeroed::<MIB_IPINTERFACE_ROW>() };
+        row.Family = AF_INET;
+        row.InterfaceLuid = luid;
+        result = unsafe { GetIpInterfaceEntry(&mut row) };
+        if result == 0 || result != ERROR_NOT_FOUND || attempt == 19 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     if result != 0 {
         return Err(ip_error("GetIpInterfaceEntry", result));
     }

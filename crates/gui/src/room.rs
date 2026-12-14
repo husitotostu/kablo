@@ -106,6 +106,28 @@ pub(crate) fn room_details_for_clipboard(
     }
 }
 
+pub(crate) fn begin_exit(
+    password: &mut Zeroizing<String>,
+    active_room_password: &mut Zeroizing<String>,
+    show_password: &mut bool,
+    exit_requested: &mut bool,
+) {
+    clear_all_room_secrets(password, active_room_password, show_password);
+    *exit_requested = true;
+}
+
+pub(crate) fn should_hide_on_close(close_requested: bool, exit_requested: bool) -> bool {
+    close_requested && !exit_requested
+}
+
+pub(crate) fn should_cancel_close(
+    close_requested: bool,
+    exit_requested: bool,
+    service_stopped: bool,
+) -> bool {
+    close_requested && exit_requested && !service_stopped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +224,32 @@ mod tests {
         assert!(secret.is_empty());
         assert!(active.is_empty());
         assert!(!show_password);
+    }
+
+    #[test]
+    fn window_close_hides_but_explicit_exit_is_not_cancelled() {
+        assert!(should_hide_on_close(true, false));
+        assert!(!should_hide_on_close(true, true));
+        assert!(!should_hide_on_close(false, false));
+        assert!(should_cancel_close(true, true, false));
+        assert!(!should_cancel_close(true, true, true));
+    }
+
+    #[test]
+    fn begin_exit_wipes_room_secrets_and_sets_exit_flag() {
+        let mut password = Zeroizing::new("room password".to_string());
+        let mut active_room_password = Zeroizing::new("active room password".to_string());
+        let mut show_password = true;
+        let mut exit_requested = false;
+        begin_exit(
+            &mut password,
+            &mut active_room_password,
+            &mut show_password,
+            &mut exit_requested,
+        );
+        assert!(password.is_empty());
+        assert!(active_room_password.is_empty());
+        assert!(!show_password);
+        assert!(exit_requested);
     }
 }

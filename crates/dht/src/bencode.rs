@@ -19,14 +19,29 @@ pub enum BencodeError {
 pub struct BencodeParser<'a> {
     input: &'a [u8],
     position: usize,
+    strict_dict_order: bool,
 }
 
 impl<'a> BencodeParser<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Bencode, BencodeError> {
+        Self::parse_with_mode(input, true)
+    }
+
+    /// Parses KRPC responses from public Mainline DHT nodes, tolerating unsorted dictionary keys
+    /// while still rejecting duplicate keys and malformed bencode syntax.
+    pub fn parse_krpc(input: &'a [u8]) -> Result<Bencode, BencodeError> {
+        Self::parse_with_mode(input, false)
+    }
+
+    fn parse_with_mode(input: &'a [u8], strict_dict_order: bool) -> Result<Bencode, BencodeError> {
         if input.len() > MAX_KRPC_BYTES {
             return Err(BencodeError::InvalidEncoding);
         }
-        let mut parser = Self { input, position: 0 };
+        let mut parser = Self {
+            input,
+            position: 0,
+            strict_dict_order,
+        };
         let value = parser.parse_value(0)?;
         if parser.position == input.len() {
             Ok(value)
@@ -150,10 +165,14 @@ impl<'a> BencodeParser<'a> {
             let Bencode::Bytes(key) = self.parse_bytes()? else {
                 return Err(BencodeError::InvalidEncoding);
             };
-            if previous.as_ref().is_some_and(|old| old >= &key) {
+            if self.strict_dict_order {
+                if previous.as_ref().is_some_and(|old| old >= &key) {
+                    return Err(BencodeError::InvalidEncoding);
+                }
+                previous = Some(key.clone());
+            } else if values.contains_key(&key) {
                 return Err(BencodeError::InvalidEncoding);
             }
-            previous = Some(key.clone());
             let value = self.parse_value(depth + 1)?;
             values.insert(key, value);
         }

@@ -78,11 +78,22 @@ mod platform {
     impl TrayMenu {
         pub fn new(ctx: egui::Context, lang: Lang) -> Result<Self, Box<dyn Error + Send + Sync>> {
             let (sender, receiver) = mpsc::channel();
-            let handle = KabloTray { sender, ctx, lang }.spawn()?;
-            Ok(Self {
-                handle: Some(handle),
-                receiver,
-            })
+            let handle = match (KabloTray { sender, ctx, lang }).spawn() {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    eprintln!("Kablo tray icon could not be created: {error}");
+                    None
+                }
+            };
+            Ok(Self { handle, receiver })
+        }
+
+        pub fn set_lang(&self, lang: Lang) {
+            if let Some(handle) = self.handle.as_ref() {
+                let _ = handle.update(|tray| {
+                    tray.lang = lang;
+                });
+            }
         }
 
         pub fn poll(&self) -> Option<TrayAction> {
@@ -90,15 +101,18 @@ mod platform {
             loop {
                 match self.receiver.try_recv() {
                     Ok(received) => action = Some(received),
-                    Err(TryRecvError::Empty) => return action,
-                    Err(TryRecvError::Disconnected) => return Some(TrayAction::Exit),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => return action,
                 }
             }
         }
 
         pub fn shutdown(&mut self) {
             if let Some(handle) = self.handle.take() {
-                handle.shutdown().wait();
+                let _ = std::thread::Builder::new()
+                    .name("kablo-tray-shutdown".to_string())
+                    .spawn(move || {
+                        handle.shutdown().wait();
+                    });
             }
         }
     }
@@ -116,6 +130,8 @@ mod platform {
 
     pub struct TrayMenu {
         icon: Option<TrayIcon>,
+        show_hide_item: MenuItem,
+        exit_item: MenuItem,
         receiver: Receiver<TrayAction>,
     }
 
@@ -148,7 +164,6 @@ mod platform {
             let (sender, receiver) = mpsc::channel();
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 if event.id == show_hide_id {
-                    let _ = kablo_platform_windows::show_own_window_by_title("Kablo");
                     let _ = sender.send(TrayAction::ToggleVisibility);
                     ctx.request_repaint();
                 } else if event.id == exit_id {
@@ -159,8 +174,16 @@ mod platform {
             }));
             Ok(Self {
                 icon: tray_icon,
+                show_hide_item: show_hide,
+                exit_item: exit,
                 receiver,
             })
+        }
+
+        pub fn set_lang(&self, lang: Lang) {
+            self.show_hide_item
+                .set_text(lang.pick("Show / Hide", "Göster / Gizle"));
+            self.exit_item.set_text(lang.pick("Exit", "Çıkış"));
         }
 
         pub fn poll(&self) -> Option<TrayAction> {

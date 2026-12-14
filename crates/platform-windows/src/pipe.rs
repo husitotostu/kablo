@@ -71,23 +71,29 @@ impl PipeListener {
 
 pub struct TimeoutPipeStream {
     handle: HANDLE,
+    timeout: Duration,
     deadline: Instant,
 }
 
-// SAFETY: TimeoutPipeStream exclusively owns its Windows pipe HANDLE and closes it on Drop;
-// Windows kernel handles can be safely moved across threads.
+// SAFETY: TimeoutPipeStream exclusively owns its Windows pipe HANDLE and closes it on Drop.
 unsafe impl Send for TimeoutPipeStream {}
 
 impl TimeoutPipeStream {
     fn from_raw(handle: HANDLE, timeout: Duration) -> Self {
         Self {
             handle,
+            timeout,
             deadline: Instant::now() + timeout,
         }
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
         self.deadline = Instant::now() + timeout;
+    }
+
+    pub fn reset_deadline(&mut self) {
+        self.deadline = Instant::now() + self.timeout;
     }
 
     fn remaining_ms(&self) -> io::Result<u32> {
@@ -111,13 +117,15 @@ impl Drop for TimeoutPipeStream {
     }
 }
 
-fn new_manual_event() -> io::Result<OwnedHandle> {
-    // SAFETY: creates an unnamed manual-reset unsignaled Win32 event.
+fn new_overlapped() -> io::Result<(OwnedHandle, OVERLAPPED)> {
+    // SAFETY: creates an unnamed manual-reset unsignaled Win32 event and zeroed OVERLAPPED.
     let event = unsafe { CreateEventW(null(), 1, 0, null()) };
     if event.is_null() {
         return Err(last_error());
     }
-    Ok(OwnedHandle(event))
+    let mut overlapped = unsafe { zeroed::<OVERLAPPED>() };
+    overlapped.hEvent = event;
+    Ok((OwnedHandle(event), overlapped))
 }
 
 fn finish_overlapped(
@@ -157,14 +165,11 @@ impl Read for TimeoutPipeStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let wait_ms = self.remaining_ms()?;
-        let event = new_manual_event()?;
-        let mut overlapped = unsafe { zeroed::<OVERLAPPED>() };
-        overlapped.hEvent = event.0;
-        let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let (wait_ms, (_event, mut overlapped)) = (self.remaining_ms()?, new_overlapped()?);
         let mut immediate = 0u32;
+        let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         // SAFETY: handle is valid overlapped pipe; buf and overlapped live through completion/cancel.
-        let ok = unsafe {
+        if unsafe {
             ReadFile(
                 self.handle,
                 buf.as_mut_ptr(),
@@ -172,8 +177,8 @@ impl Read for TimeoutPipeStream {
                 &mut immediate,
                 &mut overlapped,
             )
-        };
-        if ok != 0 {
+        } != 0
+        {
             return Ok(immediate as usize);
         }
         let error = last_error();
@@ -192,14 +197,11 @@ impl Write for TimeoutPipeStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let wait_ms = self.remaining_ms()?;
-        let event = new_manual_event()?;
-        let mut overlapped = unsafe { zeroed::<OVERLAPPED>() };
-        overlapped.hEvent = event.0;
-        let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let (wait_ms, (_event, mut overlapped)) = (self.remaining_ms()?, new_overlapped()?);
         let mut immediate = 0u32;
+        let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         // SAFETY: handle is valid overlapped pipe; buf and overlapped live through completion/cancel.
-        let ok = unsafe {
+        if unsafe {
             WriteFile(
                 self.handle,
                 buf.as_ptr(),
@@ -207,8 +209,8 @@ impl Write for TimeoutPipeStream {
                 &mut immediate,
                 &mut overlapped,
             )
-        };
-        if ok != 0 {
+        } != 0
+        {
             return Ok(immediate as usize);
         }
         let error = last_error();
@@ -224,17 +226,23 @@ impl Write for TimeoutPipeStream {
     }
 }
 
+fn ensure_approved_pipe_name(name: &str) -> io::Result<()> {
+    if is_approved_pipe_name(name) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unapproved Kablo pipe name",
+        ))
+    }
+}
+
 pub fn create_local_pipe(name: &str) -> io::Result<HANDLE> {
     create_local_pipe_instance(name, true)
 }
 
 pub fn create_local_pipe_instance(name: &str, first_instance: bool) -> io::Result<HANDLE> {
-    if !is_approved_pipe_name(name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unapproved Kablo pipe name",
-        ));
-    }
+    ensure_approved_pipe_name(name)?;
     let sddl = read_allowed_pipe_sid()
         .and_then(|sid| pipe_sddl_for_sid(&sid))
         .unwrap_or_else(|| PIPE_SDDL.to_string());
@@ -247,7 +255,6 @@ pub fn create_local_pipe_instance(name: &str, first_instance: bool) -> io::Resul
     let wide_name = wide_string(name);
     let open_mode = pipe_open_mode(first_instance);
     let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    // SAFETY: name, protected security descriptor, and overlapped pipe settings are valid.
     let handle = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
@@ -274,9 +281,7 @@ pub fn create_local_pipe_instance(name: &str, first_instance: bool) -> io::Resul
 }
 
 fn connect_pipe_handle(handle: HANDLE) -> io::Result<()> {
-    let event = new_manual_event()?;
-    let mut overlapped = unsafe { zeroed::<OVERLAPPED>() };
-    overlapped.hEvent = event.0;
+    let (event, mut overlapped) = new_overlapped()?;
     // SAFETY: handle is a valid overlapped Named Pipe server handle.
     let connected = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
     if connected != 0 {
@@ -313,7 +318,6 @@ pub fn accept_local_pipe(name: &str, first_instance: bool) -> io::Result<Timeout
 
 fn open_client_pipe_once(wide_name: &[u16]) -> io::Result<HANDLE> {
     let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
-    // SAFETY: wide_name is NUL-terminated; SECURITY_ANONYMOUS prevents server token impersonation.
     let handle = unsafe {
         CreateFileW(
             wide_name.as_ptr(),
@@ -331,32 +335,27 @@ fn open_client_pipe_once(wide_name: &[u16]) -> io::Result<HANDLE> {
     Ok(handle)
 }
 
-pub fn connect_local_pipe(name: &str) -> io::Result<TimeoutPipeStream> {
-    if !is_approved_pipe_name(name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unapproved Kablo pipe name",
-        ));
-    }
-    let wide_name = wide_string(name);
-    let mut handle = None;
-    for _ in 0..8 {
-        match open_client_pipe_once(&wide_name) {
-            Ok(opened) => {
-                handle = Some(opened);
-                break;
-            }
+fn open_client_pipe_with_wait(
+    wide_name: &[u16],
+    retries: usize,
+    wait_ms: u32,
+) -> io::Result<HANDLE> {
+    for _ in 0..retries {
+        match open_client_pipe_once(wide_name) {
+            Ok(opened) => return Ok(opened),
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 // SAFETY: `wide_name` is a valid NUL-terminated pipe name string.
-                let _ = unsafe { WaitNamedPipeW(wide_name.as_ptr(), 250) };
+                let _ = unsafe { WaitNamedPipeW(wide_name.as_ptr(), wait_ms) };
             }
             Err(error) => return Err(error),
         }
     }
-    let handle = match handle {
-        Some(opened) => opened,
-        None => open_client_pipe_once(&wide_name)?,
-    };
+    open_client_pipe_once(wide_name)
+}
+
+pub fn connect_local_pipe(name: &str) -> io::Result<TimeoutPipeStream> {
+    ensure_approved_pipe_name(name)?;
+    let handle = open_client_pipe_with_wait(&wide_string(name), 8, 250)?;
     if let Err(error) = verify_handle_owner_is_privileged(handle) {
         // SAFETY: handle failed server identity verification and is not transferred.
         let _ = unsafe { close_pipe(handle) };
@@ -369,14 +368,14 @@ pub fn probe_local_pipe(name: &str) -> io::Result<bool> {
     if !is_approved_pipe_name(name) {
         return Ok(false);
     }
-    let wide_name = wide_string(name);
-    let handle = match open_client_pipe_once(&wide_name) {
+    let handle = match open_client_pipe_with_wait(&wide_string(name), 1, 100) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => return Ok(true),
         Err(_) => return Ok(false),
     };
     let owner = verify_handle_owner_is_privileged(handle);
-    // SAFETY: handle was just opened by open_client_pipe_once and is not transferred.
+    // SAFETY: handle was opened here and is not transferred.
     let _ = unsafe { close_pipe(handle) };
     owner.map(|()| true)
 }

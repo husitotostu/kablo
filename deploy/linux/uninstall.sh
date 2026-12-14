@@ -42,6 +42,7 @@ rm -f /etc/systemd/system/kablo.service \
       /etc/tmpfiles.d/kablo.conf \
       /etc/tmpfiles.d/kablo-tmpfiles.conf \
       /etc/polkit-1/rules.d/50-kablo.rules \
+      /etc/polkit-1/localauthority/50-local.d/50-kablo.pkla \
       /usr/share/applications/kablo.desktop \
       /usr/share/icons/hicolor/32x32/apps/kablo.png \
       /usr/local/bin/kablo \

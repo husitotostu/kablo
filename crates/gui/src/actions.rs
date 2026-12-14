@@ -2,8 +2,13 @@ use crate::app::KabloApp;
 use crate::ipc::request_daemon;
 use crate::room::{clear_secret_buffer, replace_secret_buffer, validate_room_credentials};
 use kablo_daemon::control::{ControlPeer, ControlRequest, ControlResponse};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
 use zeroize::Zeroizing;
+
+pub(crate) type JoinOutcome = (String, Zeroizing<String>, io::Result<ControlResponse>);
 
 impl KabloApp {
     pub(crate) fn send(&mut self, request: ControlRequest) -> Option<ControlResponse> {
@@ -26,7 +31,52 @@ impl KabloApp {
         self.poller.trigger_now();
     }
 
+    pub(crate) fn poll_join_task(&mut self) {
+        let Some(receiver) = self.join_receiver.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((room_name, active_candidate, result)) => {
+                self.join_receiver = None;
+                let response = match result {
+                    Ok(response) => {
+                        self.error = match &response {
+                            ControlResponse::Error(message) => Some(message.clone()),
+                            _ => None,
+                        };
+                        Some(response)
+                    }
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        None
+                    }
+                };
+                if apply_join_outcome(
+                    response.as_ref(),
+                    room_name,
+                    active_candidate,
+                    &mut self.room_name,
+                    &mut self.active_room_password,
+                ) {
+                    self.refresh();
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.join_receiver = None;
+                self.error = Some(
+                    self.lang
+                        .pick("Room join task failed.", "Odaya katılma görevi sonlandı.")
+                        .to_string(),
+                );
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     pub(crate) fn join_room(&mut self) {
+        if self.join_receiver.is_some() {
+            return;
+        }
         if self.status.is_none() {
             clear_secret_buffer(&mut self.active_room_password);
             self.error = Some(
@@ -77,19 +127,34 @@ impl KabloApp {
         clear_secret_buffer(&mut self.active_room_password);
         self.show_password = false;
         self.room_copy_status = None;
-        let response = self.send(ControlRequest::JoinRoom {
+        self.error = None;
+        let socket_path = PathBuf::from(&self.socket_path);
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let request = ControlRequest::JoinRoom {
             room_name: room_name.clone(),
             password,
             direct_peer,
-        });
-        if apply_join_outcome(
-            response.as_ref(),
-            room_name,
-            active_candidate,
-            &mut self.room_name,
-            &mut self.active_room_password,
-        ) {
-            self.refresh();
+        };
+        if thread::Builder::new()
+            .name("kablo-gui-join".to_string())
+            .spawn(move || {
+                let result = request_daemon(&socket_path, &request);
+                let _ = tx.send((room_name, active_candidate, result));
+                ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.join_receiver = Some(rx);
+        } else {
+            self.error = Some(
+                self.lang
+                    .pick(
+                        "Could not start room join worker.",
+                        "Odaya katılma iş parçacığı başlatılamadı.",
+                    )
+                    .to_string(),
+            );
         }
     }
 
@@ -105,17 +170,28 @@ impl KabloApp {
         }
     }
 
-    fn set_ports(&mut self, tcp: Vec<u16>, udp: Vec<u16>, confirm_sensitive: bool) {
-        if matches!(
+    fn set_ports(&mut self, mut tcp: Vec<u16>, mut udp: Vec<u16>, confirm_sensitive: bool) -> bool {
+        tcp.sort_unstable();
+        tcp.dedup();
+        udp.sort_unstable();
+        udp.dedup();
+        let ok = matches!(
             self.send(ControlRequest::SetAllowedPorts {
-                tcp,
-                udp,
+                tcp: tcp.clone(),
+                udp: udp.clone(),
                 confirm_sensitive,
             }),
             Some(ControlResponse::Ok)
-        ) {
+        );
+        if ok {
+            if let Some(status) = self.status.as_mut() {
+                status.allowed_tcp = tcp;
+                status.allowed_udp = udp;
+                status.allow_sensitive_ports = confirm_sensitive;
+            }
             self.refresh();
         }
+        ok
     }
 
     pub(crate) fn add_port(&mut self) {
@@ -168,9 +244,10 @@ impl KabloApp {
                     .iter()
                     .chain(allowed_udp.iter())
                     .any(|value| matches!(*value, 22 | 445 | 3389));
-        self.set_ports(allowed_tcp, allowed_udp, confirm_sensitive);
-        self.port_entry.clear();
-        self.pending_sensitive_port = None;
+        if self.set_ports(allowed_tcp, allowed_udp, confirm_sensitive) {
+            self.port_entry.clear();
+            self.pending_sensitive_port = None;
+        }
     }
 
     pub(crate) fn remove_port(&mut self, port: u16, tcp: bool) {

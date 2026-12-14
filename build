@@ -76,6 +76,12 @@ has_zigbuild() {
     command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1
 }
 
+has_zigbuild_windows_target() {
+    has_zigbuild \
+        && command -v rustup >/dev/null 2>&1 \
+        && rustup target list --installed | grep -qx "${WIN_TARGET}"
+}
+
 has_mingw_windows_target() {
     command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
         && command -v rustup >/dev/null 2>&1 \
@@ -121,7 +127,7 @@ build_linux() {
 
 build_windows() {
     require_cargo
-    for file in deploy/windows/install.bat deploy/windows/uninstall.bat deploy/windows/install.ps1 deploy/windows/uninstall.ps1 deploy/windows/kablo.ico; do
+    for file in deploy/windows/install.bat deploy/windows/uninstall.bat deploy/windows/install.ps1 deploy/windows/uninstall.ps1 deploy/windows/kablo.ico deploy/windows/pack-setup.py; do
         if [[ ! -f "${file}" ]]; then
             echo "Missing Windows packaging asset: ${file}" >&2
             return 1
@@ -131,7 +137,7 @@ build_windows() {
     mapfile -t flag < <(cargo_profile_args)
     local subdir
     subdir="$(cargo_profile_subdir)"
-    if has_zigbuild; then
+    if has_zigbuild_windows_target; then
         cargo zigbuild "${flag[@]}" --locked --target "${WIN_TARGET}" --workspace
     elif has_mingw_windows_target; then
         cargo build "${flag[@]}" --locked --target "${WIN_TARGET}" --workspace
@@ -149,24 +155,32 @@ Run './build doctor' to inspect installed prerequisites.
 EOF
         return 1
     fi
-    for file in kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe; do
+    for file in kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe kablo-setup.exe; do
         if [[ ! -f "target/${WIN_TARGET}/${subdir}/${file}" ]]; then
             echo "Build output missing: target/${WIN_TARGET}/${subdir}/${file}" >&2
             return 1
         fi
     done
     rm -rf release/windows
-    mkdir -p release/windows
+    mkdir -p release/windows dist
     cp -f \
         "target/${WIN_TARGET}/${subdir}/kablo.exe" \
         "target/${WIN_TARGET}/${subdir}/kablo-daemon.exe" \
         "target/${WIN_TARGET}/${subdir}/kablo-gui.exe" \
         "target/${WIN_TARGET}/${subdir}/kablo-service.exe" \
         release/windows/
-    cp -f deploy/windows/install.bat release/windows/setup.bat
+    cp -f deploy/windows/install.bat release/windows/install.bat
     cp -f deploy/windows/uninstall.bat release/windows/uninstall.bat
     cp -f deploy/windows/install.ps1 deploy/windows/uninstall.ps1 deploy/windows/kablo.ico release/windows/
-    echo "Built Windows (${PROFILE}) in release/windows/ (setup.bat + uninstall.bat)"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 deploy/windows/pack-setup.py \
+            "target/${WIN_TARGET}/${subdir}/kablo-setup.exe" \
+            release/windows \
+            dist/kablo-windows-x86_64-setup.exe
+        echo "Built Windows (${PROFILE}) in release/windows/ (install.bat) + dist/kablo-windows-x86_64-setup.exe"
+    else
+        echo "Built Windows (${PROFILE}) in release/windows/ (install.bat + uninstall.bat; install python3 to also pack dist/kablo-windows-x86_64-setup.exe)"
+    fi
 }
 
 run_doctor() {
@@ -228,7 +242,7 @@ case "${cmd}" in
             all)     build_linux; build_windows ;;
             auto)
                 build_linux
-                if has_zigbuild || has_mingw_windows_target; then
+                if has_zigbuild_windows_target || has_mingw_windows_target; then
                     build_windows
                 else
                     echo "Skipped Windows release (no cross-toolchain installed; run './build doctor' for setup)."

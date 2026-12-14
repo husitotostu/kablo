@@ -15,7 +15,7 @@ env:
 jobs:
   build-linux:
     name: Build Linux x86_64 Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            pkg-config libx11-dev libxkbcommon-dev libgl1-mesa-dev libdbus-1-dev
+            pkg-config libx11-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libdbus-1-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -57,13 +57,17 @@ jobs:
         shell: cmd
         run: build.bat release
 
-      - name: Package Windows ZIP and checksum
+      - name: Package Windows setup.exe, ZIP, and checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Copy-Item -LiteralPath dist\kablo-windows-x86_64-setup.exe -Destination artifacts\kablo-windows-x86_64-setup.exe -Force
           Compress-Archive -Path release\windows\* -DestinationPath artifacts\kablo-windows-x86_64.zip -Force
-          $hash = (Get-FileHash -LiteralPath artifacts\kablo-windows-x86_64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  kablo-windows-x86_64.zip" | Set-Content -LiteralPath artifacts\SHA256SUMS-windows.txt -Encoding ascii
+          $lines = @(
+            "$((Get-FileHash -LiteralPath artifacts\kablo-windows-x86_64-setup.exe -Algorithm SHA256).Hash.ToLowerInvariant())  kablo-windows-x86_64-setup.exe"
+            "$((Get-FileHash -LiteralPath artifacts\kablo-windows-x86_64.zip -Algorithm SHA256).Hash.ToLowerInvariant())  kablo-windows-x86_64.zip"
+          )
+          $lines | Set-Content -LiteralPath artifacts\SHA256SUMS-windows.txt -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,7 +106,8 @@ jobs:
             - `kablo-linux-x86_64.run` — self-verifying single-file installer (`chmod +x kablo-linux-x86_64.run && sudo ./kablo-linux-x86_64.run`)
             - `kablo-linux-x86_64.tar.gz` — unpacked Linux release (`setup.sh`, `uninstall.sh`, `verify.sh`, binaries, systemd unit, desktop entry, icon)
           - **Windows (x86_64):**
-            - `kablo-windows-x86_64.zip` — extract and double-click `setup.bat` (UAC prompt, installs to `%ProgramFiles%\Kablo` with Start Menu shortcut & icon)
+            - `kablo-windows-x86_64-setup.exe` — **recommended** single-file 1-click installer (double-click, UAC prompt, installs to `%ProgramFiles%\Kablo`, registers in Start Menu & Settings → Installed Apps, and offers to launch Kablo)
+            - `kablo-windows-x86_64.zip` — unpacked portable archive (extract and double-click `install.bat`)
           - **Checksums:** `SHA256SUMS.txt`
 
           > **Note:** Built with AI assistance; review before use in sensitive environments and report bugs via GitHub Issues.
@@ -111,6 +116,7 @@ jobs:
           gh release create "${TAG}" \
             kablo-linux-x86_64.run \
             kablo-linux-x86_64.tar.gz \
+            kablo-windows-x86_64-setup.exe \
             kablo-windows-x86_64.zip \
             SHA256SUMS.txt \
             --title "Kablo ${TAG}" \

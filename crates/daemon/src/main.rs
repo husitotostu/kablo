@@ -11,7 +11,8 @@ use kablo_crypto::{derive_room_keys, virtual_ipv4_address};
 use kablo_daemon::logging::{self, DropCounters, SummaryReporter};
 use kablo_daemon::runtime::{
     add_dht_node, dht_node_id, load_dht_cache, local_hostname, local_os, new_cookie_key,
-    normalize_socket_addr, Runtime, RuntimeEvent, DHT_FAST_DISCOVERY_TICKS, EPHEMERAL_TTL,
+    normalize_socket_addr, Runtime, RuntimeAux, RuntimeEvent, DHT_FAST_DISCOVERY_TICKS,
+    EPHEMERAL_TTL,
 };
 use kablo_daemon::storage::{IdentityStore, KnownPeers};
 use kablo_dht::{is_allowed_candidate, Candidate, CandidateLimiter, DhtNode};
@@ -26,8 +27,17 @@ use std::error::Error;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+struct TunStopGuard(Arc<AtomicBool>);
+
+impl Drop for TunStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 const DEFAULT_BOOTSTRAP_NODES: [SocketAddr; 3] = [
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(52, 72, 53, 129)), 6881),
@@ -53,36 +63,45 @@ fn initial_bootstrap_nodes(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     bootstrap_nodes
 }
 
-fn spawn_bootstrap_dns_resolver(event_tx: std::sync::mpsc::SyncSender<RuntimeEvent>) {
+fn spawn_bootstrap_dns_resolver(
+    event_tx: std::sync::mpsc::SyncSender<RuntimeEvent>,
+    allow_ipv6: bool,
+) {
     let _ = std::thread::Builder::new()
         .name("kablo-bootstrap-dns".to_string())
         .spawn(move || {
-            let mut resolved_nodes = Vec::new();
-            for host in DEFAULT_BOOTSTRAP_HOSTS {
-                if let Ok(resolved) = host.to_socket_addrs() {
-                    resolved_nodes.extend(
-                        resolved
-                            .map(normalize_socket_addr)
-                            .filter(SocketAddr::is_ipv4)
-                            .take(4),
-                    );
+            for delay_secs in [0u64, 5, 15, 30, 60] {
+                if delay_secs > 0 {
+                    std::thread::sleep(Duration::from_secs(delay_secs));
                 }
-            }
-            resolved_nodes.retain(|address| {
-                Candidate::new(*address)
-                    .is_some_and(|candidate| is_allowed_candidate(candidate, None))
-            });
-            resolved_nodes.sort_unstable();
-            resolved_nodes.dedup();
-            if !resolved_nodes.is_empty() {
-                let _ = event_tx.send(RuntimeEvent::BootstrapNodes(resolved_nodes));
+                let mut resolved_nodes = Vec::new();
+                for host in DEFAULT_BOOTSTRAP_HOSTS {
+                    if let Ok(resolved) = host.to_socket_addrs() {
+                        resolved_nodes.extend(
+                            resolved
+                                .map(normalize_socket_addr)
+                                .filter(|addr| addr.is_ipv4() || allow_ipv6)
+                                .take(4),
+                        );
+                    }
+                }
+                resolved_nodes.retain(|address| {
+                    Candidate::new(*address)
+                        .is_some_and(|candidate| is_allowed_candidate(candidate, None))
+                });
+                resolved_nodes.sort_unstable();
+                resolved_nodes.dedup();
+                if !resolved_nodes.is_empty() {
+                    let _ = event_tx.send(RuntimeEvent::BootstrapNodes(resolved_nodes));
+                    return;
+                }
             }
         });
 }
 
-fn bind_udp_socket(listen: SocketAddr, explicit: bool) -> io::Result<UdpSocket> {
-    match UdpSocket::bind(listen) {
-        Ok(socket) => Ok(socket),
+fn bind_udp_socket(listen: SocketAddr, explicit: bool) -> io::Result<(UdpSocket, bool)> {
+    let socket = match UdpSocket::bind(listen) {
+        Ok(socket) => socket,
         Err(error) if !explicit && error.kind() == io::ErrorKind::AddrInUse => {
             let fallback = SocketAddr::new(listen.ip(), 0);
             tracing::warn!(
@@ -90,16 +109,34 @@ fn bind_udp_socket(listen: SocketAddr, explicit: bool) -> io::Result<UdpSocket> 
                 fallback = %fallback,
                 "default UDP listen port is in use; falling back to an ephemeral port"
             );
-            UdpSocket::bind(fallback)
+            UdpSocket::bind(fallback)?
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    let dual_stack = if listen.is_ipv6() {
+        #[cfg(target_os = "linux")]
+        {
+            kablo_platform_linux::set_ipv6_v6only(&socket, false)
+        }
+        #[cfg(windows)]
+        {
+            kablo_platform_windows::set_ipv6_v6only(&socket, false)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    Ok((socket, dual_stack))
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            eprintln!("kablo-daemon: {error}");
             tracing::error!(error = %error, "daemon stopped");
             ExitCode::FAILURE
         }
@@ -153,14 +190,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let handles = init_platform(&options, local_ip, &identity, &peers)?;
-    spawn_bootstrap_dns_resolver(handles.event_tx.clone());
+    let _tun_stop_guard = TunStopGuard(handles.tun_stop);
 
-    let socket = bind_udp_socket(options.listen, options.listen_explicit)?;
+    let (socket, dual_stack) = bind_udp_socket(options.listen, options.listen_explicit)?;
     #[cfg(target_os = "linux")]
     kablo_platform_linux::configure_udp_socket_buffers(&socket);
     #[cfg(windows)]
     kablo_platform_windows::configure_udp_socket_buffers(&socket);
     let bound_addr = socket.local_addr()?;
+    spawn_bootstrap_dns_resolver(handles.event_tx.clone(), bound_addr.is_ipv6());
     tracing::info!(
         listen = %bound_addr,
         local_ip = %local_ip,
@@ -218,12 +256,19 @@ fn run() -> Result<(), Box<dyn Error>> {
         last_gui_activity: handles.last_gui_activity,
         should_shutdown: false,
         drops,
+        aux: RuntimeAux {
+            tun_in_flight: Some(handles.tun_in_flight),
+            ..RuntimeAux::default()
+        },
     };
+    let _ = runtime.aux.socket_dual_stack.set(dual_stack);
     if let (Some(room), Some(keys)) = (options.room, initial_room_keys) {
         runtime.room_name = Some(room);
         runtime.room_keys = Some(keys);
         runtime.dht_fast_ticks = DHT_FAST_DISCOVERY_TICKS;
+        runtime.aux.active_direct_peer = runtime.default_peer;
         if let Some(peer) = runtime.default_peer {
+            runtime.aux.direct_peer_last_attempt = Some(Instant::now());
             runtime.start_initiator(peer)?;
         }
         runtime.tick_dht();
@@ -241,7 +286,7 @@ mod tests {
         let occupied = UdpSocket::bind("127.0.0.1:0").expect("bind occupied socket");
         let busy_addr = occupied.local_addr().expect("local addr");
 
-        let fallback = bind_udp_socket(busy_addr, false).expect("fallback should bind");
+        let (fallback, _) = bind_udp_socket(busy_addr, false).expect("fallback should bind");
         assert_ne!(fallback.local_addr().expect("fallback addr"), busy_addr);
 
         let explicit_err =

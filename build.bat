@@ -29,7 +29,7 @@ if /i not "%CMD%"=="fast" if /i not "%CMD%"=="--fast" if /i not "%CMD%"=="releas
     exit /b 2
 )
 
-for %%F in (install.bat uninstall.bat install.ps1 uninstall.ps1 kablo.ico) do (
+for %%F in (install.bat uninstall.bat install.ps1 uninstall.ps1 kablo.ico pack-setup.ps1) do (
     if not exist "deploy\windows\%%F" (
         echo Missing Windows packaging asset: deploy\windows\%%F 1>&2
         exit /b 1
@@ -39,7 +39,7 @@ for %%F in (install.bat uninstall.bat install.ps1 uninstall.ps1 kablo.ico) do (
 cargo build --profile "%PROFILE%" --locked --workspace
 if errorlevel 1 exit /b %errorlevel%
 
-for %%F in (kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe) do (
+for %%F in (kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe kablo-setup.exe) do (
     if not exist "target\%PROFILE%\%%F" (
         echo Build output missing: target\%PROFILE%\%%F 1>&2
         exit /b 1
@@ -50,11 +50,13 @@ if exist release\windows rmdir /s /q release\windows
 if errorlevel 1 exit /b 1
 mkdir release\windows
 if errorlevel 1 exit /b 1
+if not exist dist mkdir dist
+if errorlevel 1 exit /b 1
 for %%F in (kablo.exe kablo-daemon.exe kablo-gui.exe kablo-service.exe) do (
     copy /y "target\%PROFILE%\%%F" "release\windows\%%F" >nul
     if errorlevel 1 exit /b 1
 )
-copy /y "deploy\windows\install.bat" "release\windows\setup.bat" >nul
+copy /y "deploy\windows\install.bat" "release\windows\install.bat" >nul
 if errorlevel 1 exit /b 1
 copy /y "deploy\windows\uninstall.bat" "release\windows\uninstall.bat" >nul
 if errorlevel 1 exit /b 1
@@ -65,13 +67,17 @@ if errorlevel 1 exit /b 1
 copy /y "deploy\windows\kablo.ico" "release\windows\kablo.ico" >nul
 if errorlevel 1 exit /b 1
 
-echo Built Windows (%PROFILE%) in release\windows\ (setup.bat + uninstall.bat)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "deploy\windows\pack-setup.ps1" -StubPath "target\%PROFILE%\kablo-setup.exe" -PackageDirectory "release\windows" -OutputPath "dist\kablo-windows-x86_64-setup.exe"
+if errorlevel 1 exit /b %errorlevel%
+
+echo Built Windows (%PROFILE%) in release\windows\ (install.bat) + dist\kablo-windows-x86_64-setup.exe
 exit /b 0
 
 :cmd_clean
 if exist release\windows rmdir /s /q release\windows
 if errorlevel 1 exit /b 1
-echo Cleaned release\windows
+if exist dist\kablo-windows-x86_64-setup.exe del /f /q dist\kablo-windows-x86_64-setup.exe
+echo Cleaned release\windows and dist\kablo-windows-x86_64-setup.exe
 exit /b 0
 
 :cmd_dev

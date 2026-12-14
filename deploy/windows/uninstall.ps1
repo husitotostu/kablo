@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$LogPath = ''
+    [string]$LogPath = '',
+    [int]$WaitForPid = 0,
+    [switch]$SelfDelete
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,8 +13,14 @@ try {
         throw 'Run this uninstaller from an elevated PowerShell session.'
     }
 
+    if ($WaitForPid -gt 0) {
+        $caller = Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue
+        if ($null -ne $caller) {
+            $caller | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        }
+    }
+
     $serviceName = 'KabloService'
-    Get-Process -Name 'kablo-gui' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     if ($null -ne $service) {
         if ($service.Status -ne 'Stopped') {
@@ -34,6 +42,12 @@ try {
         }
     }
 
+    $running = @(Get-Process -Name 'kablo-gui', 'kablo-daemon', 'kablo' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+
     Get-NetFirewallRule -Name 'KabloDaemonUDP51820' -ErrorAction SilentlyContinue |
         Remove-NetFirewallRule
 
@@ -42,7 +56,20 @@ try {
         Remove-Item -LiteralPath $shortcutPath -Force
     }
 
+    $uninstallRegPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kablo'
+    if (Test-Path -LiteralPath $uninstallRegPath) {
+        Remove-Item -LiteralPath $uninstallRegPath -Recurse -Force
+    }
+
     $installDirectory = Join-Path $env:ProgramFiles 'Kablo'
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if (-not [string]::IsNullOrWhiteSpace($machinePath)) {
+        $filtered = @($machinePath -split ';' | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and ($_.TrimEnd('\') -ine $installDirectory.TrimEnd('\'))
+        })
+        [Environment]::SetEnvironmentVariable('Path', ($filtered -join ';'), 'Machine')
+    }
+
     if (Test-Path -LiteralPath $installDirectory) {
         Remove-Item -LiteralPath $installDirectory -Recurse -Force
     }
@@ -61,4 +88,17 @@ catch {
     }
     Write-Error $errText
     exit 1
+}
+finally {
+    if ($SelfDelete -and -not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        try {
+            $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+            $scriptFull = [IO.Path]::GetFullPath($PSCommandPath)
+            if ($scriptFull.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $scriptFull -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch {
+        }
+    }
 }

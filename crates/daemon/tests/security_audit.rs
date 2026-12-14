@@ -90,6 +90,7 @@ fn make_runtime(directory: &Path, password: &str) -> Result<Runtime, Box<dyn Err
         last_gui_activity: Arc::new(Mutex::new(Instant::now())),
         should_shutdown: false,
         drops: Arc::new(DropCounters::new()),
+        aux: Default::default(),
     })
 }
 

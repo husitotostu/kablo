@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
     FreeLibrary, ERROR_NO_MORE_ITEMS, FARPROC, HANDLE, HMODULE, WAIT_OBJECT_0,
@@ -130,7 +131,20 @@ impl WintunSession {
     }
 
     pub fn receive_packet_into(&self, dst: &mut Vec<u8>) -> io::Result<()> {
+        let never_stop = AtomicBool::new(false);
+        let _ = self.receive_packet_into_until(dst, &never_stop)?;
+        Ok(())
+    }
+
+    pub fn receive_packet_into_until(
+        &self,
+        dst: &mut Vec<u8>,
+        stop: &AtomicBool,
+    ) -> io::Result<bool> {
         loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             let mut size = 0u32;
             // SAFETY: session is live and size is writable.
             let packet = unsafe { (self.receive_packet)(self.session, &mut size) };
@@ -144,7 +158,7 @@ impl WintunSession {
                 unsafe {
                     (self.release_receive_packet)(self.session, packet);
                 }
-                return Ok(());
+                return Ok(true);
             }
             let error = last_error();
             if error.raw_os_error() != Some(ERROR_NO_MORE_ITEMS as i32) {

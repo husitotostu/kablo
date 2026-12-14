@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            pkg-config libx11-dev libxkbcommon-dev libgl1-mesa-dev libdbus-1-dev \
+            pkg-config libx11-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libdbus-1-dev \
             desktop-file-utils
 
       - uses: dtolnay/rust-toolchain@stable
@@ -86,21 +86,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
-          Write-Host '=== 1. Fresh install via setup.bat (cmd -> PowerShell 5.1) ==='
+          Write-Host '=== 1. Fresh install via install.bat (cmd -> PowerShell 5.1) ==='
           $env:KABLO_NO_PAUSE = '1'
-          & cmd.exe /c release\windows\setup.bat
-          if ($LASTEXITCODE -ne 0) { throw "setup.bat fresh install failed with exit $LASTEXITCODE" }
+          & cmd.exe /c release\windows\install.bat
+          if ($LASTEXITCODE -ne 0) { throw "install.bat fresh install failed with exit $LASTEXITCODE" }
 
-          Write-Host '=== 2. Reinstall / upgrade test via powershell.exe -File ==='
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\install.ps1 -DesktopUserSid $sid
-          if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit $LASTEXITCODE" }
+          Write-Host '=== 2. Reinstall / upgrade via single-file kablo-windows-x86_64-setup.exe --silent ==='
+          $setupProc = Start-Process -FilePath 'dist\kablo-windows-x86_64-setup.exe' -ArgumentList '--silent' -Wait -PassThru
+          if ($setupProc.ExitCode -ne 0) { throw "kablo-windows-x86_64-setup.exe failed with exit $($setupProc.ExitCode)" }
 
-          Write-Host '=== 3. Verify installed files, service config, shortcut, and firewall ==='
+          Write-Host '=== 3. Verify installed files, service config, shortcut, Installed Apps entry, and firewall ==='
           $installDir = Join-Path $env:ProgramFiles 'Kablo'
           foreach ($f in @('kablo.exe', 'kablo-daemon.exe', 'kablo-gui.exe', 'kablo-service.exe', 'kablo.ico', 'uninstall.ps1', 'wintun.dll')) {
               if (-not (Test-Path -LiteralPath (Join-Path $installDir $f) -PathType Leaf)) {
                   throw "Missing installed file: $f"
               }
+          }
+          if (-not (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kablo')) {
+              throw 'Missing Add/Remove Programs registry entry'
           }
           $ownerSid = (Get-Content -LiteralPath (Join-Path $env:ProgramData 'Kablo\owner.sid') -Raw).Trim()
           if ($ownerSid -ne $sid) { throw "owner.sid mismatch: expected $sid, got $ownerSid" }

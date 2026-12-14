@@ -5,7 +5,10 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
@@ -13,7 +16,7 @@ use windows_sys::Win32::System::Services::{
     SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
     SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS,
     SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
 };
 
 const SERVICE_NAME: &str = "KabloService";
@@ -90,10 +93,27 @@ pub fn install_service(executable: &Path) -> io::Result<()> {
 
 pub fn start_service() -> io::Result<u32> {
     let service = open_service(SERVICE_START | SERVICE_QUERY_STATUS)?;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while query_service_state(service.0)? == SERVICE_STOP_PENDING && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // SAFETY: service handle holds SERVICE_START and passes no arguments.
     if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
         let error = last_error();
-        if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+        if error.raw_os_error() == Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32) {
+            while query_service_state(service.0)? == SERVICE_STOP_PENDING
+                && Instant::now() < wait_deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
+                let retry_err = last_error();
+                if retry_err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+                    return Err(retry_err);
+                }
+            }
+        } else if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
             return Err(error);
         }
     }

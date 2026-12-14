@@ -2,10 +2,12 @@ mod cookie;
 mod data_plane;
 pub mod dht_cache;
 mod dht_loop;
+mod dht_store;
 mod event_loop;
 mod flows;
 mod handshake;
 mod lifecycle;
+mod maintenance;
 pub mod peer_meta;
 mod provisional;
 mod session;
@@ -36,7 +38,10 @@ pub use dht_cache::{
     add_dht_node, dht_node_id, load_dht_cache, normalize_socket_addr, persist_dht_cache,
     DHT_NODE_TTL,
 };
-pub use event_loop::{RuntimeEvent, PACKET_POOL_CAPACITY, RUNTIME_EVENT_CAPACITY};
+pub use event_loop::{
+    try_reserve_tun_slot, RuntimeEvent, MAX_QUEUED_TUN, PACKET_POOL_CAPACITY,
+    RUNTIME_EVENT_CAPACITY,
+};
 pub use peer_meta::{local_hostname, local_os, OsKind};
 
 pub const MAX_PACKET_BYTES: usize = 4097;
@@ -54,7 +59,7 @@ pub const OUTBOUND_FLOW_TTL: Duration = Duration::from_secs(120);
 pub const DHT_FAST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 pub const DHT_FAST_DISCOVERY_TICKS: u8 = 5;
 pub const DHT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
-pub const DHT_LOOKUP_INTERVAL: Duration = Duration::from_secs(12 * 60);
+pub const DHT_LOOKUP_INTERVAL: Duration = Duration::from_secs(4 * 60);
 pub const DHT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DHT_MAX_CONSECUTIVE_FAILURES: u8 = 3;
 pub const EPHEMERAL_TTL: Duration = Duration::from_secs(65);
@@ -114,10 +119,20 @@ pub struct PendingHandshake {
     pub(crate) ephemeral: [u8; 32],
     pub(crate) first_message: [u8; MSG1_LEN],
     pub(crate) started: Instant,
+    pub(crate) last_retransmit: Instant,
     pub(crate) initiator: bool,
     pub(crate) cookie_retries: u8,
     pub(crate) last_cookie: Option<[u8; COOKIE_PAYLOAD_LEN]>,
     pub(crate) source: PendingSource,
+}
+
+#[derive(Default)]
+pub struct RuntimeAux {
+    pub broadcast_flows: HashMap<OutboundFlow, Instant>,
+    pub active_direct_peer: Option<SocketAddr>,
+    pub direct_peer_last_attempt: Option<Instant>,
+    pub socket_dual_stack: OnceLock<bool>,
+    pub tun_in_flight: Option<Arc<AtomicUsize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -136,6 +151,8 @@ pub struct Session {
     pub outbound_key: Zeroizing<[u8; 32]>,
     pub(crate) inbound_cipher: ChaCha20Poly1305,
     pub(crate) outbound_cipher: ChaCha20Poly1305,
+    pub(crate) previous_inbound: Option<(ChaCha20Poly1305, ReplayWindow, Instant)>,
+    pub(crate) rekey_confirm_pending: bool,
     pub(crate) trust_state: Option<TrustState>,
     pub(crate) trust_revision: u64,
     pub(crate) replay: ReplayWindow,
@@ -225,9 +242,24 @@ pub struct Runtime {
     pub last_gui_activity: Arc<Mutex<Instant>>,
     pub should_shutdown: bool,
     pub drops: Arc<DropCounters>,
+    pub aux: RuntimeAux,
 }
 
 impl Runtime {
+    pub(crate) fn socket_is_v6(&self) -> bool {
+        *self
+            .socket_is_ipv6
+            .get_or_init(|| matches!(self.socket.local_addr(), Ok(SocketAddr::V6(_))))
+    }
+
+    pub(crate) fn socket_accepts_addr(&self, address: SocketAddr) -> bool {
+        let is_v6 = self.socket_is_v6();
+        match address {
+            SocketAddr::V4(_) => !is_v6 || *self.aux.socket_dual_stack.get_or_init(|| true),
+            SocketAddr::V6(_) => is_v6,
+        }
+    }
+
     pub(crate) fn send_udp(&self, packet: &[u8], address: SocketAddr) -> io::Result<usize> {
         send_udp_with_socket(&self.socket, &self.socket_is_ipv6, packet, address)
     }

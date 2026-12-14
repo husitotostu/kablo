@@ -15,6 +15,12 @@ impl Lang {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(locale) = kablo_platform_windows::detect_user_locale() {
+            if let Some(lang) = Self::parse(&locale) {
+                return lang;
+            }
+        }
         Self::En
     }
 
@@ -90,8 +96,8 @@ impl Lang {
         #[cfg(windows)]
         {
             self.pick(
-                "Access denied to Kablo Named Pipe — re-run setup.bat from this Windows user account so permissions match your user.",
-                "Kablo Named Pipe erişimi reddedildi — izinlerin bu kullanıcıya tanımlanması için setup.bat dosyasını bu Windows hesabından tekrar çalıştırın.",
+                "Access denied to Kablo Named Pipe — re-run kablo-setup.exe (or install.bat) from this Windows user account so permissions match your user.",
+                "Kablo Named Pipe erişimi reddedildi — izinlerin bu kullanıcıya tanımlanması için kablo-setup.exe (veya install.bat) kurulumunu bu Windows hesabından tekrar çalıştırın.",
             )
         }
     }

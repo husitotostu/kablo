@@ -80,7 +80,7 @@ record_result() {
 
 host_glibc_version() {
     local first_line=""
-    first_line="$(ldd --version 2>&1 | head -n1 || true)"
+    first_line="$(LC_ALL=C ldd --version 2>&1 | head -n1 || true)"
     if [[ "${first_line}" =~ ([0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$ ]]; then
         printf '%s\n' "${BASH_REMATCH[1]}"
     fi
@@ -90,9 +90,9 @@ binary_max_glibc() {
     local bin="$1"
     local versions=""
     if command -v readelf >/dev/null 2>&1; then
-        versions="$(readelf -Ws --wide "${bin}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true)"
+        versions="$(LC_ALL=C readelf -Ws --wide "${bin}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true)"
     elif command -v objdump >/dev/null 2>&1; then
-        versions="$(objdump -T "${bin}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true)"
+        versions="$(LC_ALL=C objdump -T "${bin}" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true)"
     fi
     if [[ -n "${versions}" ]]; then
         printf '%s\n' "${versions}" | sed 's/^GLIBC_//' | sort -V | tail -n1
@@ -120,7 +120,7 @@ check_binaries_ldd_and_glibc() {
             continue
         fi
         ldd_rc=0
-        ldd_out="$(ldd "${bin_path}" 2>&1)" || ldd_rc=$?
+        ldd_out="$(LC_ALL=C ldd "${bin_path}" 2>&1)" || ldd_rc=$?
         if [[ "${ldd_rc}" -ne 0 ]] || printf '%s\n' "${ldd_out}" | grep -qE "not found|version ['\`]GLIBC_"; then
             local first_err
             first_err="$(printf '%s\n' "${ldd_out}" | grep -E "not found|version ['\`]GLIBC_" | head -n1 || true)"
@@ -280,14 +280,19 @@ check_kablo0_and_routing() {
         return
     fi
 
-    local ip_fwd
-    ip_fwd="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "")"
-    if [[ "${ip_fwd}" != "0" ]]; then
-        record_result "FAIL" "kablo0 & host-only route" "ip_forward=${ip_fwd:-unknown} (expected 0)"
+    local kablo_fwd global_fwd
+    kablo_fwd="$(cat /proc/sys/net/ipv4/conf/kablo0/forwarding 2>/dev/null || echo "")"
+    global_fwd="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "")"
+    if [[ "${kablo_fwd}" != "0" ]]; then
+        record_result "FAIL" "kablo0 & host-only route" "kablo0 forwarding=${kablo_fwd:-unknown} (expected 0)"
         return
     fi
 
-    record_result "PASS" "kablo0 & host-only route" "${local_cidr}, route=10.99.0.0/16 only, ip_forward=0"
+    if [[ "${global_fwd}" != "0" ]]; then
+        record_result "PASS" "kablo0 & host-only route" "${local_cidr}, route=10.99.0.0/16 only, kablo0/forwarding=0 (host ip_forward=${global_fwd})"
+    else
+        record_result "PASS" "kablo0 & host-only route" "${local_cidr}, route=10.99.0.0/16 only, ip_forward=0"
+    fi
 }
 
 check_runtime_dir_and_sockets() {

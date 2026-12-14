@@ -149,11 +149,17 @@ fn apply_descriptor_to_handle(
     if expect_directory {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }
+    let is_system = current_user_sid().ok().as_deref() == Some(SYSTEM_SID);
+    let desired_access = if is_system {
+        READ_CONTROL | WRITE_DAC | WRITE_OWNER
+    } else {
+        READ_CONTROL | WRITE_DAC
+    };
     // SAFETY: wide_path is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT prevents junction traversal.
     let handle = unsafe {
         CreateFileW(
             wide_path.as_ptr(),
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null_mut(),
             OPEN_EXISTING,
@@ -207,15 +213,26 @@ fn apply_descriptor_to_handle(
     {
         return Err(last_error());
     }
-    // SAFETY: handle is pinned to the verified non-reparse object; sets protected DACL + owner.
-    let status = unsafe {
-        SetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
+    // SAFETY: handle is pinned to the verified non-reparse object; sets protected DACL (and owner when running as SYSTEM).
+    let (sec_info, owner_ptr) = if is_system {
+        (
             OWNER_SECURITY_INFORMATION
                 | DACL_SECURITY_INFORMATION
                 | PROTECTED_DACL_SECURITY_INFORMATION,
             owner_sid,
+        )
+    } else {
+        (
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+        )
+    };
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            sec_info,
+            owner_ptr,
             null_mut(),
             dacl,
             null_mut(),

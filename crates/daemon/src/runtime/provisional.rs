@@ -1,11 +1,11 @@
 use super::{
     PendingSource, ProvisionalSession, Runtime, MAX_DHT_PENDING, MAX_PENDING_PER_IP,
-    MAX_PROVISIONAL_SESSIONS, MAX_SESSIONS,
+    MAX_PROVISIONAL_SESSIONS,
 };
 use crate::logging::DropReason;
 use crate::storage::TrustState;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use kablo_crypto::virtual_ipv4_address;
 use kablo_transport::PENDING_TIMEOUT;
 use sha2::Sha256;
@@ -24,6 +24,7 @@ pub(crate) struct DerivedSessionKeys {
 
 pub(crate) fn derive_session_keys(
     state: &snow::HandshakeState,
+    psk: &[u8; 32],
 ) -> Result<Option<DerivedSessionKeys>, Box<dyn Error>> {
     if !state.is_handshake_finished() {
         return Ok(None);
@@ -36,8 +37,10 @@ pub(crate) fn derive_session_keys(
     };
     let peer_public = x25519_dalek::PublicKey::from(public_key);
     let peer_ip = Ipv4Addr::from(virtual_ipv4_address(&peer_public));
+    // Under Noise_XXpsk3, the final handshake hash incorporates DH (ee/es/se) + trailing PSK;
+    // binding `psk` as HKDF salt adds defense-in-depth and `handshake_hash` is never logged or exposed.
     let handshake_hash = state.get_handshake_hash();
-    let hkdf = hkdf::Hkdf::<Sha256>::new(None, handshake_hash);
+    let hkdf = hkdf::Hkdf::<Sha256>::new(Some(psk.as_slice()), handshake_hash);
     let mut material = Zeroizing::new([0u8; 64]);
     hkdf.expand(b"kablo data-plane key v1", &mut *material)
         .map_err(|_| io::Error::other("data key derivation failed"))?;
@@ -62,6 +65,19 @@ pub(crate) fn derive_session_keys(
     }))
 }
 
+pub(crate) struct TransportFrame<'a> {
+    pub(crate) address: SocketAddr,
+    pub(crate) sequence: u64,
+    pub(crate) nonce: &'a [u8; 12],
+    pub(crate) aad: &'a [u8],
+    pub(crate) ciphertext: &'a [u8],
+    pub(crate) ct_body: &'a [u8],
+    pub(crate) tag: &'a Tag,
+    pub(crate) now: Instant,
+}
+
+pub(crate) type ResolvedPeer = (Ipv4Addr, Option<TrustState>);
+
 impl Runtime {
     pub(crate) fn stage_provisional_session(
         &mut self,
@@ -69,7 +85,11 @@ impl Runtime {
         peer_addr: SocketAddr,
         source: PendingSource,
     ) -> Result<(), Box<dyn Error>> {
-        let Some(keys) = derive_session_keys(&state)? else {
+        let Some(psk) = self.room_keys.as_ref().map(|keys| &keys.auth_key_psk) else {
+            self.drops.record(DropReason::Policy);
+            return Ok(());
+        };
+        let Some(keys) = derive_session_keys(&state, psk)? else {
             self.drops.record(DropReason::Authentication);
             return Ok(());
         };
@@ -162,56 +182,162 @@ impl Runtime {
         Ok(installed.then_some(peer_ip))
     }
 
-    pub(crate) fn prepare_session_slot(
+    /// Attempts to authenticate a packet from an unrecognized endpoint against existing sessions
+    /// (NAT rebinding / endpoint roaming). Checks replay before updating `session.peer_addr`.
+    pub(crate) fn try_roam_session(
+        &mut self,
+        frame: &TransportFrame<'_>,
+        plaintext: &mut [u8],
+    ) -> Option<Ipv4Addr> {
+        let mut matched_ip = None;
+        for (&peer_ip, session) in &self.sessions {
+            plaintext.copy_from_slice(frame.ct_body);
+            if session
+                .inbound_cipher
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(frame.nonce),
+                    frame.aad,
+                    plaintext,
+                    frame.tag,
+                )
+                .is_ok()
+            {
+                matched_ip = Some(peer_ip);
+                break;
+            }
+        }
+        let peer_ip = matched_ip?;
+        if self.is_peer_revoked(peer_ip) {
+            return None;
+        }
+        let old_addr = {
+            let session = self.sessions.get_mut(&peer_ip)?;
+            if !session.replay.accept(frame.sequence) {
+                return None;
+            }
+            let old = session.peer_addr;
+            session.peer_addr = frame.address;
+            session.rekey_confirm_pending = false;
+            old
+        };
+        if self.session_addresses.get(&old_addr) == Some(&peer_ip) {
+            self.session_addresses.remove(&old_addr);
+        }
+        self.session_addresses.insert(frame.address, peer_ip);
+        tracing::info!(peer_ip = %peer_ip, old_addr = %old_addr, new_addr = %frame.address, "peer endpoint roamed");
+        Some(peer_ip)
+    }
+
+    pub(crate) fn decrypt_for_session(
         &mut self,
         peer_ip: Ipv4Addr,
-        peer_addr: SocketAddr,
-        fingerprint: &str,
-        trust_state: TrustState,
-    ) -> bool {
-        if let Some(existing) = self.sessions.get(&peer_ip) {
-            if existing.fingerprint != fingerprint {
-                if trust_state == TrustState::Trusted
-                    && existing.trust_state != Some(TrustState::Trusted)
-                {
-                    self.remove_session(peer_ip);
-                } else {
-                    self.drops.record(DropReason::Policy);
-                    return false;
-                }
-            }
-        }
-        if let Some(old_ip) = self
-            .session_addresses
-            .get(&peer_addr)
-            .copied()
-            .filter(|&ip| ip != peer_ip)
+        frame: &TransportFrame<'_>,
+        plaintext: &mut [u8],
+    ) -> Result<bool, DropReason> {
+        let Some(session) = self.sessions.get_mut(&peer_ip) else {
+            return Ok(false);
+        };
+        plaintext.copy_from_slice(frame.ct_body);
+        if session
+            .inbound_cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(frame.nonce),
+                frame.aad,
+                plaintext,
+                frame.tag,
+            )
+            .is_ok()
         {
-            let old_trusted = self
-                .sessions
-                .get(&old_ip)
-                .is_some_and(|s| s.trust_state == Some(TrustState::Trusted));
-            if old_trusted && trust_state != TrustState::Trusted {
-                self.drops.record(DropReason::Policy);
-                return false;
+            if !session.replay.accept(frame.sequence) {
+                return Err(DropReason::Replay);
             }
-            self.remove_session(old_ip);
+            session.rekey_confirm_pending = false;
+            return Ok(true);
         }
-        if !self.sessions.contains_key(&peer_ip) && self.sessions.len() >= MAX_SESSIONS {
-            let victim = (trust_state == TrustState::Trusted).then(|| {
-                self.sessions
-                    .iter()
-                    .find(|(_, s)| s.trust_state != Some(TrustState::Trusted))
-                    .map(|(ip, _)| *ip)
-            });
-            match victim.flatten() {
-                Some(victim_ip) => self.remove_session(victim_ip),
-                None => {
-                    self.drops.record(DropReason::Policy);
-                    return false;
+        let mut clear_previous = false;
+        if let Some((prev_cipher, prev_replay, prev_expires)) = session.previous_inbound.as_mut() {
+            if frame.now >= *prev_expires {
+                clear_previous = true;
+            } else {
+                plaintext.copy_from_slice(frame.ct_body);
+                if prev_cipher
+                    .decrypt_in_place_detached(
+                        Nonce::from_slice(frame.nonce),
+                        frame.aad,
+                        plaintext,
+                        frame.tag,
+                    )
+                    .is_ok()
+                {
+                    return if prev_replay.accept(frame.sequence) {
+                        Ok(true)
+                    } else {
+                        Err(DropReason::Replay)
+                    };
                 }
             }
         }
-        true
+        if clear_previous {
+            session.previous_inbound = None;
+        }
+        Ok(false)
+    }
+
+    fn check_active_trust(
+        &mut self,
+        peer_ip: Ipv4Addr,
+    ) -> Result<Option<Option<TrustState>>, Box<dyn Error>> {
+        let trust = self.sync_session_trust(peer_ip)?;
+        if matches!(trust, None | Some(TrustState::Revoked)) {
+            self.remove_session(peer_ip);
+            self.drops.record(DropReason::Policy);
+            return Ok(None);
+        }
+        Ok(Some(trust))
+    }
+
+    pub(crate) fn resolve_and_decrypt_transport(
+        &mut self,
+        frame: &TransportFrame<'_>,
+        plaintext: &mut [u8],
+    ) -> Result<Option<ResolvedPeer>, Box<dyn Error>> {
+        if let Some(known_ip) = self.session_addresses.get(&frame.address).copied() {
+            let Some(trust) = self.check_active_trust(known_ip)? else {
+                return Ok(None);
+            };
+            match self.decrypt_for_session(known_ip, frame, plaintext) {
+                Ok(true) => return Ok(Some((known_ip, trust))),
+                Err(reason) => {
+                    self.drops.record(reason);
+                    return Ok(None);
+                }
+                Ok(false) => {}
+            }
+        }
+        if let Some(promoted_ip) =
+            self.try_promote_provisional(frame.address, frame.nonce, frame.aad, frame.ciphertext)?
+        {
+            let Some(trust) = self.check_active_trust(promoted_ip)? else {
+                return Ok(None);
+            };
+            return match self.decrypt_for_session(promoted_ip, frame, plaintext) {
+                Ok(true) => Ok(Some((promoted_ip, trust))),
+                Err(reason) => {
+                    self.drops.record(reason);
+                    Ok(None)
+                }
+                Ok(false) => {
+                    self.drops.record(DropReason::Authentication);
+                    Ok(None)
+                }
+            };
+        }
+        if !self.session_addresses.contains_key(&frame.address) {
+            if let Some(roamed_ip) = self.try_roam_session(frame, plaintext) {
+                return Ok(self.check_active_trust(roamed_ip)?.map(|t| (roamed_ip, t)));
+            }
+        }
+        self.drops.record(DropReason::Authentication);
+        Ok(None)
     }
 }

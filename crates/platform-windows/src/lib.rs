@@ -1,5 +1,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod sfx;
+
 #[cfg(windows)]
 mod gui_host;
 #[cfg(windows)]
@@ -100,8 +102,9 @@ pub fn pipe_sddl_for_sid(sid: &str) -> Option<String> {
 #[cfg(windows)]
 pub fn configure_udp_socket_buffers(socket: &std::net::UdpSocket) {
     use std::os::windows::io::AsRawSocket;
+    use std::ptr::null_mut;
     use windows_sys::Win32::Networking::WinSock::{
-        setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+        setsockopt, WSAIoctl, SIO_UDP_CONNRESET, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
     };
 
     let size: i32 = 2 * 1024 * 1024;
@@ -114,12 +117,43 @@ pub fn configure_udp_socket_buffers(socket: &std::net::UdpSocket) {
         // SAFETY: `bytes` holds a valid 32-bit integer buffer length for a live Winsock UDP handle.
         let _ = unsafe { setsockopt(raw, SOL_SOCKET, option, bytes.as_ptr(), len) };
     }
+    let mut disable_connreset: u32 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: disables ICMP Port Unreachable WSAECONNRESET notifications on this UDP socket.
+    let _ = unsafe {
+        WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&mut disable_connreset as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+            None,
+        )
+    };
+}
+
+#[cfg(windows)]
+pub fn set_ipv6_v6only(socket: &std::net::UdpSocket, v6only: bool) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IPV6, IPV6_V6ONLY, SOCKET};
+
+    let value: u32 = u32::from(v6only);
+    let bytes = value.to_ne_bytes();
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return false;
+    };
+    let raw = socket.as_raw_socket() as SOCKET;
+    // SAFETY: `bytes` holds a valid 32-bit IPV6_V6ONLY flag for a live IPv6 Winsock handle.
+    unsafe { setsockopt(raw, IPPROTO_IPV6, IPV6_V6ONLY, bytes.as_ptr(), len) == 0 }
 }
 
 #[cfg(windows)]
 pub use gui_host::{
-    acquire_gui_instance_lock, show_own_window_by_title, show_window_by_title, GuiFocusWatcher,
-    GuiInstanceLock,
+    acquire_gui_instance_lock, detect_user_locale, is_own_window_minimized,
+    show_own_window_by_title, show_window_by_title, GuiFocusWatcher, GuiInstanceLock,
 };
 #[cfg(windows)]
 pub use net_config::configure_adapter;

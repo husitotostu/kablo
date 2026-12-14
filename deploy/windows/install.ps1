@@ -71,12 +71,16 @@ try {
         }
     }
 
-    Get-Process -Name 'kablo-gui' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     if ($null -ne $service -and $service.Status -ne 'Stopped') {
         Stop-Service -Name $serviceName -Force
         (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+
+    $running = @(Get-Process -Name 'kablo-gui', 'kablo-daemon', 'kablo' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
     }
 
     New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
@@ -121,7 +125,6 @@ try {
     }
 
     New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
-    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($dataDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo ACL'
     Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @(
         $dataDirectory, '/inheritance:r',
         '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
@@ -132,7 +135,6 @@ try {
     Set-Content -LiteralPath (Join-Path $dataDirectory 'owner.sid') -Value $targetSid -NoNewline -Encoding ascii
     $logsDirectory = Join-Path $dataDirectory 'logs'
     New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
-    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($logsDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo\logs ACL'
     Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @(
         $logsDirectory, '/inheritance:r',
         '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
@@ -171,9 +173,20 @@ try {
     if ($null -ne $existingRule) {
         $existingRule | Remove-NetFirewallRule
     }
-    New-NetFirewallRule -Name $firewallRuleName -DisplayName 'Kablo daemon UDP 51820' `
-        -Direction Inbound -Action Allow -Protocol UDP -LocalPort 51820 `
+    New-NetFirewallRule -Name $firewallRuleName -DisplayName 'Kablo daemon UDP' `
+        -Direction Inbound -Action Allow -Protocol UDP `
         -Program (Join-Path $installDirectory 'kablo-daemon.exe') | Out-Null
+
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $pathEntries = @()
+    if (-not [string]::IsNullOrWhiteSpace($machinePath)) {
+        $pathEntries = @($machinePath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $alreadyInPath = $pathEntries | Where-Object { $_.TrimEnd('\') -ieq $installDirectory.TrimEnd('\') }
+    if (-not $alreadyInPath) {
+        $newPath = ($pathEntries + $installDirectory) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')
+    }
 
     $shortcutDirectory = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
     $shortcutPath = Join-Path $shortcutDirectory 'Kablo.lnk'
@@ -183,6 +196,20 @@ try {
     $shortcut.WorkingDirectory = $installDirectory
     $shortcut.IconLocation = (Join-Path $installDirectory 'kablo.ico') + ',0'
     $shortcut.Save()
+
+    $uninstallRegPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kablo'
+    $installedBytes = (Get-ChildItem -LiteralPath $installDirectory -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    $estimatedKb = [int][Math]::Max(1, [Math]::Ceiling(($installedBytes + 0) / 1024))
+    New-Item -Path $uninstallRegPath -Force | Out-Null
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'DisplayName' -Value 'Kablo'
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'DisplayVersion' -Value '0.1.0'
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'Publisher' -Value 'Kablo'
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'DisplayIcon' -Value (Join-Path $installDirectory 'kablo.ico')
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'InstallLocation' -Value $installDirectory
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'UninstallString' -Value ('"' + (Join-Path $installDirectory 'kablo.exe') + '" uninstall')
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'NoModify' -Type DWord -Value 1
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'NoRepair' -Type DWord -Value 1
+    Set-ItemProperty -LiteralPath $uninstallRegPath -Name 'EstimatedSize' -Type DWord -Value $estimatedKb
 
     Write-Output 'Kablo installed. KabloService is set to Manual and is not started automatically.'
     exit 0

@@ -1,5 +1,5 @@
 use super::dht_cache::{
-    add_dht_node_for_target, closest_dht_addresses, normalize_socket_addr, persist_dht_cache,
+    add_dht_node_for_targets, closest_dht_addresses, normalize_socket_addr, persist_dht_cache,
     DHT_NODE_TTL,
 };
 use super::{
@@ -9,9 +9,10 @@ use super::{
 };
 use crate::logging::DropReason;
 use kablo_dht::{
-    announce_peer_request, extract_response_nodes, extract_response_peers, extract_response_token,
-    find_node_request, get_peers_request, is_allowed_candidate, is_amplification_port, is_bogon,
-    Bencode, BencodeParser, Candidate, DhtNode, MAX_DHT_NODES, MAX_KRPC_BYTES,
+    announce_peer_request_with_port, extract_response_nodes, extract_response_peers,
+    extract_response_token, find_node_request, get_peers_request, is_allowed_candidate,
+    is_amplification_port, is_bogon, Bencode, BencodeParser, Candidate, DhtNode, MAX_DHT_NODES,
+    MAX_KRPC_BYTES,
 };
 use std::collections::HashSet;
 use std::error::Error;
@@ -29,7 +30,7 @@ impl Runtime {
             self.drops.record(DropReason::Malformed);
             return Ok(());
         }
-        let value = match BencodeParser::parse(packet) {
+        let value = match BencodeParser::parse_krpc(packet) {
             Ok(value) => value,
             Err(_) => {
                 self.drops.record(DropReason::Malformed);
@@ -135,6 +136,9 @@ impl Runtime {
             .take(64)
         {
             node.address = normalize_socket_addr(node.address);
+            if !self.socket_accepts_addr(node.address) {
+                continue;
+            }
             let Some(candidate) = Candidate::new(node.address) else {
                 self.drops.record(DropReason::Policy);
                 continue;
@@ -156,13 +160,16 @@ impl Runtime {
 
     pub fn remember_dht_node(&mut self, node: DhtNode) {
         let normalized = normalize_socket_addr(node.address);
+        if !self.socket_accepts_addr(normalized) {
+            return;
+        }
         let existing_verified = self
             .dht_nodes
             .iter()
             .find(|existing| existing.address == normalized)
             .map(|existing| existing.verified);
-        let target = self.dht_info_hashes().first().copied();
-        let inserted = add_dht_node_for_target(&mut self.dht_nodes, node, target.as_ref());
+        let targets = self.dht_info_hashes();
+        let inserted = add_dht_node_for_targets(&mut self.dht_nodes, node, &targets);
         let promoted = existing_verified == Some(false)
             && self
                 .dht_nodes
@@ -175,29 +182,25 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn announce_to(&mut self, address: SocketAddr, info_hash: [u8; 20], token: &[u8]) {
-        let Some(transaction_id) = self.next_dht_transaction_id() else {
-            return;
-        };
-        let Some(packet) =
-            announce_peer_request(&transaction_id, &self.dht_node_id, &info_hash, token)
-        else {
-            self.drops.record(DropReason::Policy);
-            return;
-        };
-        if self.send_udp(&packet, address).is_ok() {
-            tracing::debug!(node = %address, "sent dht announce_peer");
-            self.dht_transactions.insert(
-                transaction_id,
-                DhtTransaction {
-                    address,
-                    kind: DhtQueryKind::Announce,
-                    started: Instant::now(),
-                },
-            );
-        } else {
-            self.drops.record(DropReason::Policy);
+    fn record_dht_failure(&mut self, address: SocketAddr) {
+        let failures = self.dht_node_failures.entry(address).or_insert(0);
+        *failures = failures.saturating_add(1);
+        if *failures >= DHT_MAX_CONSECUTIVE_FAILURES {
+            self.dht_nodes.retain(|node| node.address != address);
+            self.dht_transactions.retain(|_, tx| tx.address != address);
+            self.dht_node_failures.remove(&address);
         }
+    }
+
+    pub(crate) fn announce_to(&mut self, address: SocketAddr, info_hash: [u8; 20], token: &[u8]) {
+        let port = self
+            .socket
+            .local_addr()
+            .map(|addr| addr.port())
+            .unwrap_or(51820);
+        self.send_dht_query(address, DhtQueryKind::Announce, |tx, id| {
+            announce_peer_request_with_port(tx, id, &info_hash, token, port)
+        });
     }
 
     pub(crate) fn next_dht_transaction_id(&mut self) -> Option<[u8; 8]> {
@@ -219,49 +222,43 @@ impl Runtime {
     }
 
     pub(crate) fn send_find_node(&mut self, address: SocketAddr, target: [u8; 20]) {
-        let Some(transaction_id) = self.next_dht_transaction_id() else {
-            self.drops.record(DropReason::Policy);
-            return;
-        };
-        let Some(packet) = find_node_request(&transaction_id, &self.dht_node_id, &target) else {
-            self.drops.record(DropReason::Policy);
-            return;
-        };
-        if self.send_udp(&packet, address).is_ok() {
-            tracing::debug!(node = %address, "sent dht find_node");
-            self.dht_transactions.insert(
-                transaction_id,
-                DhtTransaction {
-                    address,
-                    kind: DhtQueryKind::FindNode,
-                    started: Instant::now(),
-                },
-            );
-        } else {
-            self.drops.record(DropReason::Policy);
-        }
+        self.send_dht_query(address, DhtQueryKind::FindNode, |tx, id| {
+            find_node_request(tx, id, &target)
+        });
     }
 
     pub(crate) fn send_get_peers(&mut self, address: SocketAddr, info_hash: [u8; 20]) {
+        self.send_dht_query(address, DhtQueryKind::GetPeers(info_hash), |tx, id| {
+            get_peers_request(tx, id, &info_hash)
+        });
+    }
+
+    fn send_dht_query<F>(&mut self, address: SocketAddr, kind: DhtQueryKind, build: F)
+    where
+        F: FnOnce(&[u8], &[u8; 20]) -> Option<Vec<u8>>,
+    {
+        if !self.socket_accepts_addr(address) {
+            return;
+        }
         let Some(transaction_id) = self.next_dht_transaction_id() else {
             self.drops.record(DropReason::Policy);
             return;
         };
-        let Some(packet) = get_peers_request(&transaction_id, &self.dht_node_id, &info_hash) else {
+        let Some(packet) = build(&transaction_id, &self.dht_node_id) else {
             self.drops.record(DropReason::Policy);
             return;
         };
         if self.send_udp(&packet, address).is_ok() {
-            tracing::debug!(node = %address, "sent dht get_peers");
             self.dht_transactions.insert(
                 transaction_id,
                 DhtTransaction {
                     address,
-                    kind: DhtQueryKind::GetPeers(info_hash),
+                    kind,
                     started: Instant::now(),
                 },
             );
         } else {
+            self.record_dht_failure(address);
             self.drops.record(DropReason::Policy);
         }
     }
@@ -303,13 +300,7 @@ impl Runtime {
             now.saturating_duration_since(transaction.started) < DHT_TRANSACTION_TIMEOUT
         });
         for address in timed_out_addrs {
-            let failures = self.dht_node_failures.entry(address).or_insert(0);
-            *failures = failures.saturating_add(1);
-            if *failures >= DHT_MAX_CONSECUTIVE_FAILURES {
-                self.dht_nodes.retain(|node| node.address != address);
-                self.dht_transactions.retain(|_, tx| tx.address != address);
-                self.dht_node_failures.remove(&address);
-            }
+            self.record_dht_failure(address);
         }
         let known_addrs: HashSet<SocketAddr> =
             self.dht_nodes.iter().map(|node| node.address).collect();
@@ -358,7 +349,7 @@ impl Runtime {
                 }
             }
         }
-        let in_flight: HashSet<SocketAddr> = self
+        let mut in_flight: HashSet<SocketAddr> = self
             .dht_transactions
             .values()
             .map(|tx| tx.address)
@@ -368,6 +359,7 @@ impl Runtime {
             let addresses = closest_dht_addresses(&self.dht_nodes, &info_hash, 16, &in_flight);
             queried_count = queried_count.saturating_add(addresses.len());
             for address in addresses {
+                in_flight.insert(address);
                 self.send_get_peers(address, info_hash);
             }
         }

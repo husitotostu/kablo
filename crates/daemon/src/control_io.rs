@@ -1,8 +1,10 @@
-use crate::control::{ControlRequest, ControlResponse};
+use crate::control::{ControlMessage, ControlRequest, ControlResponse};
 use kablo_crypto::{derive_room_keys, RoomKeys};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -31,10 +33,11 @@ pub(crate) fn prederive_join_keys(request: &ControlRequest) -> Result<Option<Roo
     if gate.is_some_and(|last| last.elapsed() < JOIN_ROOM_COOLDOWN) {
         return Err("too many join requests; retry shortly".to_string());
     }
-    *gate = Some(Instant::now());
-    derive_room_keys(room_name, password.as_str())
+    let result = derive_room_keys(room_name, password.as_str())
         .map(Some)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    *gate = Some(Instant::now());
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -139,4 +142,62 @@ fn read_frame<R: Read>(stream: &mut R) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut body = Zeroizing::new(vec![0u8; length]);
     stream.read_exact(body.as_mut_slice())?;
     Ok(body)
+}
+
+struct ClientTrackerGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ClientTrackerGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 0 {
+            tracing::error!("GUI client count underflow");
+        }
+    }
+}
+
+pub(crate) fn execute_request(
+    request: ControlRequest,
+    commands: &SyncSender<ControlMessage>,
+    tracker: Option<(&AtomicUsize, &Mutex<Instant>)>,
+) -> io::Result<(ControlResponse, bool)> {
+    let _guard = tracker.map(|(clients, activity)| {
+        clients.fetch_add(1, Ordering::AcqRel);
+        match activity.lock() {
+            Ok(mut clock) => *clock = Instant::now(),
+            Err(_) => tracing::error!("GUI activity clock lock poisoned"),
+        }
+        ClientTrackerGuard(clients)
+    });
+    let prederived_keys = match prederive_join_keys(&request) {
+        Ok(keys) => keys,
+        Err(message) => return Ok((ControlResponse::Error(message), false)),
+    };
+    let shutdown_if_idle = matches!(&request, ControlRequest::ShutdownIfIdle);
+    let (response_sender, response_receiver) = std::sync::mpsc::sync_channel(1);
+    match commands.try_send(ControlMessage {
+        request,
+        prederived_keys,
+        response: response_sender,
+    }) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            return Ok((ControlResponse::Error("daemon busy".to_string()), false));
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "daemon control loop stopped",
+            ));
+        }
+    }
+    let response = match response_receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(response) => response,
+        Err(RecvTimeoutError::Timeout) => {
+            ControlResponse::Error("daemon request timed out".to_string())
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            ControlResponse::Error("daemon control loop stopped".to_string())
+        }
+    };
+    let should_shutdown = shutdown_if_idle && response == ControlResponse::Ok;
+    Ok((response, should_shutdown))
 }

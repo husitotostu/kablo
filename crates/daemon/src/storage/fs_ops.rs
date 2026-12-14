@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[cfg(unix)]
 pub(crate) const STATE_DIR_MODE: u32 = 0o700;
@@ -158,7 +159,11 @@ pub(crate) fn atomic_create(path: &Path, contents: &[u8], mode: u32) -> io::Resu
         Err(error) => Err(error),
     };
     let cleanup = fs::remove_file(&temp_path);
-    combine_results(result, cleanup)
+    let combined = combine_results(result, cleanup);
+    if combined.is_ok() {
+        sync_parent_dir(path);
+    }
+    combined
 }
 
 pub(crate) fn atomic_replace(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
@@ -169,7 +174,7 @@ pub(crate) fn atomic_replace(path: &Path, contents: &[u8], mode: u32) -> io::Res
     })();
     drop(file);
     let result = match write_result {
-        Ok(()) => fs::rename(&temp_path, path),
+        Ok(()) => rename_with_retry(&temp_path, path),
         Err(error) => Err(error),
     };
     let cleanup = match fs::remove_file(&temp_path) {
@@ -177,7 +182,39 @@ pub(crate) fn atomic_replace(path: &Path, contents: &[u8], mode: u32) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     };
-    combine_results(result, cleanup)
+    let combined = combine_results(result, cleanup);
+    if combined.is_ok() {
+        sync_parent_dir(path);
+    }
+    combined
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    for attempt in 0..5u8 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                    && attempt < 4 =>
+            {
+                std::thread::sleep(Duration::from_millis(20 * u64::from(attempt + 1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fs::rename(src, dst)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn combine_results(primary: io::Result<()>, cleanup: io::Result<()>) -> io::Result<()> {

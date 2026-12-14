@@ -81,6 +81,9 @@ pub fn extract_response_peers(value: &Bencode) -> Vec<Candidate> {
             Bencode::Bytes(bytes) if bytes.len() == 6 => {
                 parse_compact_ipv4_peers(bytes).into_iter().next()
             }
+            Bencode::Bytes(bytes) if bytes.len() == 18 => {
+                parse_compact_ipv6_peers(bytes).into_iter().next()
+            }
             _ => None,
         }));
     }
@@ -222,10 +225,21 @@ pub fn announce_peer_request(
     info_hash: &[u8; 20],
     token: &[u8],
 ) -> Option<Vec<u8>> {
+    announce_peer_request_with_port(transaction_id, peer_id, info_hash, token, 51820)
+}
+
+pub fn announce_peer_request_with_port(
+    transaction_id: &[u8],
+    peer_id: &[u8; 20],
+    info_hash: &[u8; 20],
+    token: &[u8],
+    port: u16,
+) -> Option<Vec<u8>> {
     if transaction_id.is_empty() || transaction_id.len() > 8 || token.is_empty() || token.len() > 64
     {
         return None;
     }
+    let announce_port = if port == 0 { 51820 } else { port };
     let mut inner = vec![b'd'];
     inner.extend_from_slice(b"2:id");
     inner.extend_from_slice(format!("{}:", peer_id.len()).as_bytes());
@@ -234,7 +248,7 @@ pub fn announce_peer_request(
     inner.extend_from_slice(b"9:info_hash");
     inner.extend_from_slice(format!("{}:", info_hash.len()).as_bytes());
     inner.extend_from_slice(info_hash);
-    inner.extend_from_slice(b"4:porti51820e");
+    inner.extend_from_slice(format!("4:porti{announce_port}e").as_bytes());
     inner.extend_from_slice(b"5:token");
     inner.extend_from_slice(format!("{}:", token.len()).as_bytes());
     inner.extend_from_slice(token);

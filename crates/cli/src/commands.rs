@@ -101,7 +101,17 @@ fn run_platform_logs(lines: usize, follow: bool) -> Result<(), Box<dyn Error>> {
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf);
+    let mut offset = start.saturating_add(buf.len() as u64);
+    let mut last_created = file.metadata().ok().and_then(|m| m.created().ok());
+    let display_bytes = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => buf.get(pos + 1..).unwrap_or(&[]),
+            None => &[],
+        }
+    } else {
+        buf.as_slice()
+    };
+    let text = String::from_utf8_lossy(display_bytes);
     let collected: Vec<&str> = text.lines().collect();
     let skip = collected.len().saturating_sub(lines);
     let mut stdout = io::stdout().lock();
@@ -113,22 +123,34 @@ fn run_platform_logs(lines: usize, follow: bool) -> Result<(), Box<dyn Error>> {
     if !follow {
         return Ok(());
     }
-    let mut offset = file_len;
     let mut chunk = [0u8; 4096];
     loop {
         thread::sleep(Duration::from_millis(200));
-        let current_len = match std::fs::metadata(&log_path) {
-            Ok(meta) => meta.len(),
+        let meta = match std::fs::metadata(&log_path) {
+            Ok(meta) => meta,
             Err(_) => continue,
         };
-        if current_len < offset {
-            file = File::open(&log_path)?;
-            offset = 0;
+        let current_len = meta.len();
+        let current_created = meta.created().ok();
+        let rotated = current_len < offset
+            || (last_created.is_some()
+                && current_created.is_some()
+                && current_created != last_created);
+        if rotated {
+            match File::open(&log_path) {
+                Ok(reopened) => {
+                    file = reopened;
+                    offset = 0;
+                    last_created = current_created;
+                }
+                Err(_) => continue,
+            }
         }
         if current_len > offset {
-            file.seek(SeekFrom::Start(offset))?;
-            loop {
-                let read = file.read(&mut chunk)?;
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            while let Ok(read) = file.read(&mut chunk) {
                 if read == 0 {
                     break;
                 }
@@ -247,16 +269,24 @@ fn run_platform_uninstall(purge: bool) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    // Copy uninstall.ps1 to TEMP and launch detached with our PID so kablo.exe can exit and
+    // release its image lock inside %ProgramFiles%\Kablo before Remove-Item deletes the folder.
+    let pid = std::process::id();
+    let temp_script = std::env::temp_dir().join(format!("kablo-uninstall-{pid}.ps1"));
+    std::fs::copy(&script, &temp_script)?;
     let status = Command::new("powershell.exe")
-        .env("KABLO_UNINSTALL_SCRIPT", &script)
+        .env("KABLO_UNINSTALL_SCRIPT", &temp_script)
+        .env("KABLO_CALLER_PID", pid.to_string())
         .args([
             "-NoProfile",
             "-Command",
-            "$psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $env:KABLO_UNINSTALL_SCRIPT + [char]34; $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $psArgs -Wait -PassThru; exit $p.ExitCode",
+            "$ErrorActionPreference = 'Stop'; $psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $env:KABLO_UNINSTALL_SCRIPT + [char]34 + ' -WaitForPid ' + $env:KABLO_CALLER_PID + ' -SelfDelete'; try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $psArgs | Out-Null; exit 0 } catch { Write-Error $_.Exception.Message; exit 1 }",
         ])
         .status()?;
     if !status.success() {
+        let _ = std::fs::remove_file(&temp_script);
         return Err(io::Error::other(format!("uninstall exited with status {status}")).into());
     }
+    println!("Kablo uninstaller launched.");
     Ok(())
 }

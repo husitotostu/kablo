@@ -11,7 +11,7 @@ use std::error::Error;
 use std::ffi::CString;
 use std::io;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -73,6 +73,8 @@ pub(crate) struct PlatformHandles {
     pub(crate) control_rx: Receiver<ControlMessage>,
     pub(crate) gui_clients: Arc<AtomicUsize>,
     pub(crate) last_gui_activity: Arc<Mutex<Instant>>,
+    pub(crate) tun_in_flight: Arc<AtomicUsize>,
+    pub(crate) tun_stop: Arc<AtomicBool>,
 }
 
 pub(crate) fn init_platform(
@@ -176,24 +178,18 @@ pub(crate) fn init_platform(
                             .name("kablo-gui-ipc-worker".to_string())
                             .spawn(move || {
                                 let _slot = slot;
-                                worker_clients.fetch_add(1, Ordering::AcqRel);
-                                match worker_activity.lock() {
-                                    Ok(mut activity) => *activity = Instant::now(),
-                                    Err(_) => tracing::error!("GUI activity clock lock poisoned"),
-                                }
-                                let result = kablo_daemon::control::serve_stream(
+                                let result = kablo_daemon::control::serve_stream_tracked(
                                     stream,
                                     uid,
                                     gid,
                                     group_gid,
                                     &worker_control_tx,
+                                    &worker_clients,
+                                    &worker_activity,
                                 );
                                 let requested_shutdown = matches!(&result, Ok(true));
                                 if result.is_err() {
                                     tracing::debug!("local GUI IPC request failed");
-                                }
-                                if worker_clients.fetch_sub(1, Ordering::AcqRel) == 0 {
-                                    tracing::error!("GUI client count underflow");
                                 }
                                 if requested_shutdown
                                     && worker_idle_tx.send(RuntimeEvent::IdleShutdown).is_err()
@@ -215,10 +211,14 @@ pub(crate) fn init_platform(
             }
         })?;
 
+    let tun_in_flight = Arc::new(AtomicUsize::new(0));
+    let tun_stop = Arc::new(AtomicBool::new(false));
     let tun_event_tx = event_tx.clone();
+    let reader_in_flight = Arc::clone(&tun_in_flight);
+    let reader_stop = Arc::clone(&tun_stop);
     thread::Builder::new()
         .name("kablo-tun-reader".to_string())
-        .spawn(move || read_tun(tun_reader, tun_event_tx))?;
+        .spawn(move || read_tun(tun_reader, tun_event_tx, reader_in_flight, reader_stop))?;
 
     Ok(PlatformHandles {
         tun: tun_writer,
@@ -227,5 +227,7 @@ pub(crate) fn init_platform(
         control_rx,
         gui_clients,
         last_gui_activity,
+        tun_in_flight,
+        tun_stop,
     })
 }

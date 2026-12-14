@@ -4,7 +4,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(crate) fn request_daemon(path: &Path, request: &ControlRequest) -> io::Result<ControlResponse> {
-    request_daemon_with_timeout(path, request, Duration::from_secs(2))
+    let timeout = match request {
+        ControlRequest::JoinRoom { .. } => Duration::from_secs(10),
+        _ => Duration::from_secs(3),
+    };
+    request_daemon_with_timeout(path, request, timeout)
 }
 
 #[cfg(target_os = "linux")]

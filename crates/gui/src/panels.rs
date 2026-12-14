@@ -52,6 +52,7 @@ impl KabloApp {
                 .clicked()
             {
                 self.lang = self.lang.toggle();
+                self.tray.set_lang(self.lang);
             }
             if ui.button(lang.pick("Exit", "Çıkış")).clicked() {
                 self.request_exit(ctx);
@@ -128,7 +129,7 @@ impl KabloApp {
             .status
             .as_ref()
             .and_then(|status| status.room_name.as_deref());
-        let daemon_ready = self.status.is_some();
+        let daemon_ready = self.status.is_some() && self.join_receiver.is_none();
         let joined = active_room.is_some();
         let can_join = can_join_room(&self.room_name, &self.password);
         let can_copy = copyable_room_credentials(

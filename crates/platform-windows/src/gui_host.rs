@@ -4,14 +4,15 @@ use std::ptr::null;
 use windows_sys::Win32::Foundation::{
     GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, OpenProcess,
     QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, INFINITE,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
-    SW_RESTORE, SW_SHOW,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+    ShowWindow, SW_RESTORE, SW_SHOW,
 };
 
 const GUI_INSTANCE_MUTEX_NAME: &str = r"Local\KabloGuiSingleInstance";
@@ -169,6 +170,36 @@ fn focus_matching_window(mut search: EnumSearch) -> bool {
         let _ = SetForegroundWindow(search.found);
     }
     true
+}
+
+pub fn is_own_window_minimized(title: &str) -> bool {
+    // SAFETY: GetCurrentProcessId has no preconditions.
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut search = EnumSearch {
+        title: title.to_string(),
+        expected_pid: Some(pid),
+        expected_exe: None,
+        found: std::ptr::null_mut(),
+    };
+    let ptr = (&mut search as *mut EnumSearch) as LPARAM;
+    // SAFETY: `search` stays alive on this stack frame until EnumWindows returns.
+    let _ = unsafe { EnumWindows(Some(enum_window_callback), ptr) };
+    if search.found.is_null() {
+        return false;
+    }
+    // SAFETY: `search.found` is a verified top-level HWND owned by the current process.
+    unsafe { IsIconic(search.found) != 0 }
+}
+
+pub fn detect_user_locale() -> Option<String> {
+    let mut buf = [0u16; 85];
+    // SAFETY: buf is writable for 85 UTF-16 code units (LOCALE_NAME_MAX_LENGTH).
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let slice = buf.get(..(len as usize).saturating_sub(1))?;
+    Some(String::from_utf16_lossy(slice))
 }
 
 pub fn show_own_window_by_title(title: &str) -> bool {

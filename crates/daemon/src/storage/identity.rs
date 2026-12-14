@@ -86,10 +86,12 @@ fn read_private_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, StorageError> {
     Ok(key)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::storage::fs_ops::STATE_DIR_MODE;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -111,23 +113,27 @@ mod tests {
         let first = IdentityStore::open(&state_dir)?;
         let second = IdentityStore::open(&state_dir)?;
         assert_eq!(first.fingerprint(), second.fingerprint());
-        assert_eq!(
-            fs::metadata(&state_dir)?.permissions().mode() & 0o7777,
-            STATE_DIR_MODE
-        );
-        assert_eq!(
-            fs::metadata(state_dir.join("identity.key"))?
-                .permissions()
-                .mode()
-                & 0o7777,
-            PRIVATE_FILE_MODE
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&state_dir)?.permissions().mode() & 0o7777,
+                STATE_DIR_MODE
+            );
+            assert_eq!(
+                fs::metadata(state_dir.join("identity.key"))?
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                PRIVATE_FILE_MODE
+            );
+        }
         drop(first);
         drop(second);
         fs::remove_dir_all(&parent)?;
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_existing_state_directory_with_loose_permissions(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -140,6 +146,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_state_directory() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
@@ -154,6 +161,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_existing_identity_file_with_loose_permissions(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -168,6 +176,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_identity_file() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;

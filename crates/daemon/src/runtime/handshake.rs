@@ -11,9 +11,10 @@ use kablo_transport::PENDING_TIMEOUT;
 use std::error::Error;
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_COOKIE_RETRIES: u8 = 2;
+const GLARE_RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(500);
 
 impl Runtime {
     pub(crate) fn handle_msg1(
@@ -111,13 +112,27 @@ impl Runtime {
         }
         self.pending
             .retain(|_, pending| now.saturating_duration_since(pending.started) < PENDING_TIMEOUT);
-        if let Some(pending) = self.pending.get(&address) {
+        let mut glare_retransmit = None;
+        if let Some(pending) = self.pending.get_mut(&address) {
             if pending.initiator && glare_winner(&pending.ephemeral, &ephemeral) {
+                if now.saturating_duration_since(pending.last_retransmit)
+                    >= GLARE_RETRANSMIT_COOLDOWN
+                {
+                    pending.last_retransmit = now;
+                    glare_retransmit = Some(pending.first_message);
+                } else {
+                    return Ok(());
+                }
+            } else if !pending.initiator && pending.ephemeral == ephemeral {
                 return Ok(());
             }
-            if !pending.initiator && pending.ephemeral == ephemeral {
-                return Ok(());
+        }
+        if let Some(first_message) = glare_retransmit {
+            // Peer just pierced its NAT to reach us; retransmit our winning Msg1 through the open pinhole.
+            if self.send_udp(&first_message, address).is_err() {
+                self.drops.record(DropReason::Policy);
             }
+            return Ok(());
         }
         let replacing_same_addr = self.pending.contains_key(&address);
         let inbound_count = self
@@ -183,6 +198,7 @@ impl Runtime {
                 ephemeral,
                 first_message: [0u8; MSG1_LEN],
                 started: now,
+                last_retransmit: now,
                 initiator: false,
                 cookie_retries: 0,
                 last_cookie: None,
@@ -319,6 +335,7 @@ impl Runtime {
                 ephemeral,
                 first_message,
                 started: now,
+                last_retransmit: now,
                 initiator: true,
                 cookie_retries: 0,
                 last_cookie: None,

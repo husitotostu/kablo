@@ -91,12 +91,12 @@ pub fn source_spoof_check(packet: &[u8], assigned: IpAddr) -> bool {
 }
 
 pub fn clamp_tcp_mss_options(options: &mut [u8], mss: u16) -> bool {
-    let mut changed = false;
+    clamp_tcp_mss_options_delta(options, mss).is_some()
+}
+
+fn clamp_tcp_mss_options_delta(options: &mut [u8], mss: u16) -> Option<(u16, u16)> {
     let mut position = 0;
-    while position < options.len() {
-        let Some(kind) = options.get(position).copied() else {
-            break;
-        };
+    while let Some(&kind) = options.get(position) {
         if kind == 0 {
             break;
         }
@@ -104,99 +104,63 @@ pub fn clamp_tcp_mss_options(options: &mut [u8], mss: u16) -> bool {
             position += 1;
             continue;
         }
-        let Some(length_position) = position.checked_add(1) else {
-            break;
-        };
-        let Some(length_byte) = options.get(length_position) else {
-            break;
-        };
-        let length = usize::from(*length_byte);
-        let Some(end) = position.checked_add(length) else {
-            break;
-        };
+        let length = usize::from(*options.get(position.checked_add(1)?)?);
+        let end = position.checked_add(length)?;
         if length < 2 || end > options.len() {
             break;
         }
         if kind == 2 && length == 4 {
-            let Some(mss_start) = position.checked_add(2) else {
-                break;
-            };
-            let Some(mss_end) = mss_start.checked_add(2) else {
-                break;
-            };
-            let Some(current_bytes) = options.get(mss_start..mss_end) else {
-                break;
-            };
-            let Ok(current_bytes) = <[u8; 2]>::try_from(current_bytes) else {
-                break;
-            };
-            let current = u16::from_be_bytes(current_bytes);
+            let mss_start = position.checked_add(2)?;
+            let target = options.get_mut(mss_start..mss_start.checked_add(2)?)?;
+            let current = u16::from_be_bytes(<[u8; 2]>::try_from(&*target).ok()?);
             if current > mss {
-                if let Some(target) = options.get_mut(mss_start..mss_end) {
-                    target.copy_from_slice(&mss.to_be_bytes());
-                }
-                changed = true;
+                target.copy_from_slice(&mss.to_be_bytes());
+                return Some((current, mss));
             }
         }
-        position += length;
+        position = end;
     }
-    changed
+    None
+}
+
+/// RFC 1624 incremental checksum update for replacing one 16-bit word (`old` -> `new`).
+fn rfc1624_update_checksum(checksum: u16, old: u16, new: u16) -> u16 {
+    let mut sum = u32::from(!checksum) + u32::from(!old) + u32::from(new);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 pub fn clamp_tcp_mss(packet: &mut [u8]) -> bool {
+    clamp_tcp_mss_inner(packet).is_some()
+}
+
+fn clamp_tcp_mss_inner(packet: &mut [u8]) -> Option<()> {
     let (ihl, mss_target) = match validate_ip_packet(packet) {
         Some((IpPacket::V4 { protocol: 6, .. }, ihl)) => (ihl, MSS_TARGET),
         Some((IpPacket::V6 { next_header: 6, .. }, ihl)) => (ihl, MSS_TARGET_IPV6),
-        _ => return false,
+        _ => return None,
     };
-    let Some(minimum_length) = ihl.checked_add(20) else {
-        return false;
-    };
-    if packet.len() < minimum_length {
-        return false;
+    if packet.len() < ihl.checked_add(20)? || (*packet.get(ihl.checked_add(13)?)? & 0x02) == 0 {
+        return None;
     }
-    let Some(data_offset) = ihl.checked_add(12) else {
-        return false;
-    };
-    let Some(data_offset_byte) = packet.get(data_offset) else {
-        return false;
-    };
-    let header_length = usize::from(data_offset_byte >> 4) * 4;
-    let Some(tcp_end) = ihl.checked_add(header_length) else {
-        return false;
-    };
+    let header_length = usize::from(*packet.get(ihl.checked_add(12)?)? >> 4) * 4;
+    let tcp_end = ihl.checked_add(header_length)?;
     if header_length < 20 || tcp_end > packet.len() {
-        return false;
+        return None;
     }
-    let Some(options_start) = ihl.checked_add(20) else {
-        return false;
-    };
-    let Some(options) = packet.get_mut(options_start..tcp_end) else {
-        return false;
-    };
-    let changed = clamp_tcp_mss_options(options, mss_target);
-    if changed {
-        let Some(checksum_start) = ihl.checked_add(16) else {
-            return false;
-        };
-        let Some(checksum_end) = checksum_start.checked_add(2) else {
-            return false;
-        };
-        let Some(checksum_field) = packet.get_mut(checksum_start..checksum_end) else {
-            return false;
-        };
-        checksum_field.fill(0);
-        let Some(checksum) = tcp_checksum(packet, ihl) else {
-            return false;
-        };
-        let Some(checksum_field) = packet.get_mut(checksum_start..checksum_end) else {
-            return false;
-        };
-        checksum_field.copy_from_slice(&checksum.to_be_bytes());
-    }
-    changed
+    let options = packet.get_mut(ihl.checked_add(20)?..tcp_end)?;
+    let (old_mss, new_mss) = clamp_tcp_mss_options_delta(options, mss_target)?;
+    let checksum_start = ihl.checked_add(16)?;
+    let checksum_field = packet.get_mut(checksum_start..checksum_start.checked_add(2)?)?;
+    let existing = u16::from_be_bytes(<[u8; 2]>::try_from(&*checksum_field).ok()?);
+    let updated = rfc1624_update_checksum(existing, old_mss, new_mss);
+    checksum_field.copy_from_slice(&updated.to_be_bytes());
+    Some(())
 }
 
+#[cfg(test)]
 fn tcp_checksum(packet: &[u8], ihl: usize) -> Option<u16> {
     let mut sum = 0u32;
     match packet.first().map(|byte| byte >> 4) {
@@ -220,6 +184,7 @@ fn tcp_checksum(packet: &[u8], ihl: usize) -> Option<u16> {
     Some(!sum as u16)
 }
 
+#[cfg(test)]
 fn sum_words(sum: &mut u32, bytes: &[u8]) {
     let mut chunks = bytes.chunks_exact(2);
     for word in &mut chunks {
@@ -312,14 +277,16 @@ mod tests {
             .ok_or("missing total length field")?
             .copy_from_slice(&44u16.to_be_bytes());
         *packet.get_mut(32).ok_or("missing TCP data offset")? = 0x60;
-        packet
-            .get_mut(36..38)
-            .ok_or("missing TCP checksum")?
-            .copy_from_slice(&0u16.to_be_bytes());
+        *packet.get_mut(33).ok_or("missing TCP flags")? = 0x02;
         packet
             .get_mut(40..44)
             .ok_or("missing TCP MSS option")?
             .copy_from_slice(&[2, 4, 0x05, 0xb4]);
+        let initial_checksum = tcp_checksum(&packet, 20).ok_or("checksum failed")?;
+        packet
+            .get_mut(36..38)
+            .ok_or("missing TCP checksum")?
+            .copy_from_slice(&initial_checksum.to_be_bytes());
         assert!(clamp_tcp_mss(&mut packet));
         assert_eq!(
             packet
@@ -328,13 +295,15 @@ mod tests {
                 .map(u16::from_be_bytes),
             Some(MSS_TARGET)
         );
-        assert!(matches!(
-            packet
-                .get(36..38)
-                .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-                .map(u16::from_be_bytes),
-            Some(checksum) if checksum != 0
-        ));
+        let actual_checksum = packet
+            .get(36..38)
+            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+            .map(u16::from_be_bytes);
+        packet
+            .get_mut(36..38)
+            .ok_or("missing TCP checksum")?
+            .fill(0);
+        assert_eq!(actual_checksum, tcp_checksum(&packet, 20));
         Ok(())
     }
 
@@ -352,6 +321,7 @@ mod tests {
             .ok_or("missing IPv6 payload length")?
             .copy_from_slice(&24u16.to_be_bytes());
         *packet.get_mut(52).ok_or("missing TCP data offset")? = 0x60;
+        *packet.get_mut(53).ok_or("missing TCP flags")? = 0x02;
         packet
             .get_mut(60..64)
             .ok_or("missing TCP MSS option")?

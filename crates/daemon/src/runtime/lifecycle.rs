@@ -188,6 +188,8 @@ impl Runtime {
         self.dht_next_lookup = None;
         self.dht_fast_ticks = DHT_FAST_DISCOVERY_TICKS;
         let peer_target = direct_peer.or(self.default_peer);
+        self.aux.active_direct_peer = peer_target;
+        self.aux.direct_peer_last_attempt = Some(Instant::now());
         tracing::info!(
             direct_peer = peer_target.is_some(),
             dht_nodes = self.dht_nodes.len(),
@@ -213,6 +215,9 @@ impl Runtime {
         self.sessions.clear();
         self.session_addresses.clear();
         self.outbound_flows.clear();
+        self.aux.broadcast_flows.clear();
+        self.aux.active_direct_peer = None;
+        self.aux.direct_peer_last_attempt = None;
         self.own_external_addr = None;
         self.own_external_addr_seen = None;
         self.reflected_addrs.clear();
@@ -237,6 +242,13 @@ impl Runtime {
         }
         self.outbound_flows
             .retain(|flow, _| flow.peer_ip != peer_ip);
+        self.aux
+            .broadcast_flows
+            .retain(|flow, _| flow.peer_ip != peer_ip);
+        if self.sessions.is_empty() && self.room_keys.is_some() {
+            self.dht_next_lookup = None;
+            self.dht_fast_ticks = DHT_FAST_DISCOVERY_TICKS;
+        }
     }
 
     pub fn idle_shutdown_due(&self, now: Instant) -> io::Result<bool> {

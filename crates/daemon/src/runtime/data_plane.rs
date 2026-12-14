@@ -1,4 +1,5 @@
 use super::peer_meta::{decode_control_frame, CONTROL_PREFIX, KEEPALIVE_PAYLOAD};
+use super::provisional::TransportFrame;
 use super::{send_udp_with_socket, Runtime, MAX_PACKET_BYTES};
 use crate::logging::DropReason;
 use crate::storage::{peers_revision, TrustState};
@@ -122,73 +123,33 @@ impl Runtime {
             self.drops.record(DropReason::Malformed);
             return Ok(());
         };
-        let mut peer_ip = match self.session_addresses.get(&address).copied() {
-            Some(ip) => ip,
-            None => match self.try_promote_provisional(address, &nonce, aad, ciphertext)? {
-                Some(ip) => ip,
-                None => {
-                    self.drops.record(DropReason::Authentication);
-                    return Ok(());
-                }
-            },
-        };
-        let mut trust_state = self.sync_session_trust(peer_ip)?;
-        if matches!(trust_state, None | Some(TrustState::Revoked)) {
-            self.remove_session(peer_ip);
-            self.drops.record(DropReason::Policy);
-            return Ok(());
-        }
         let (ct_body, tag_bytes) = ciphertext.split_at(plaintext_len);
         let mut plaintext_buf = [0u8; MAX_PACKET_BYTES];
         let Some(plaintext) = plaintext_buf.get_mut(..plaintext_len) else {
             self.drops.record(DropReason::Malformed);
             return Ok(());
         };
-        plaintext.copy_from_slice(ct_body);
         let tag = Tag::from_slice(tag_bytes);
-        let decrypted_ok = self.sessions.get(&peer_ip).is_some_and(|session| {
-            session
-                .inbound_cipher
-                .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, plaintext, tag)
-                .is_ok()
-        });
-        if !decrypted_ok {
-            if let Some(promoted_ip) =
-                self.try_promote_provisional(address, &nonce, aad, ciphertext)?
-            {
-                peer_ip = promoted_ip;
-                trust_state = self.sync_session_trust(peer_ip)?;
-                if matches!(trust_state, None | Some(TrustState::Revoked)) {
-                    self.remove_session(peer_ip);
-                    self.drops.record(DropReason::Policy);
-                    return Ok(());
-                }
-                plaintext.copy_from_slice(ct_body);
-                let ok_after_promote = self.sessions.get(&peer_ip).is_some_and(|session| {
-                    session
-                        .inbound_cipher
-                        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, plaintext, tag)
-                        .is_ok()
-                });
-                if !ok_after_promote {
-                    self.drops.record(DropReason::Authentication);
-                    return Ok(());
-                }
-            } else {
-                self.drops.record(DropReason::Authentication);
-                return Ok(());
-            }
-        }
         let now = Instant::now();
+        let frame = TransportFrame {
+            address,
+            sequence,
+            nonce: &nonce,
+            aad,
+            ciphertext,
+            ct_body,
+            tag,
+            now,
+        };
+        let Some((peer_ip, trust_state)) = self.resolve_and_decrypt_transport(&frame, plaintext)?
+        else {
+            return Ok(());
+        };
         let parsed = {
             let Some(session) = self.sessions.get_mut(&peer_ip) else {
                 self.drops.record(DropReason::Authentication);
                 return Ok(());
             };
-            if !session.replay.accept(sequence) {
-                self.drops.record(DropReason::Replay);
-                return Ok(());
-            }
             session.last_received = now;
             if let Some(frame) = decode_control_frame(plaintext) {
                 session.packets = session.packets.saturating_add(1);
@@ -281,6 +242,7 @@ impl Runtime {
             let candidates: Vec<Ipv4Addr> = self.sessions.keys().copied().collect();
             for target in candidates {
                 if self.sync_session_trust(target)? == Some(TrustState::Trusted) {
+                    self.record_broadcast_reply_flow(target, packet, destination, ihl, now);
                     self.send_to_peer_at(target, packet, false, now)?;
                 }
             }

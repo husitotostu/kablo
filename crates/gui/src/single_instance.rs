@@ -41,6 +41,19 @@ mod platform {
                 return Ok(path);
             }
         }
+        if let Some(home) = std::env::var_os("HOME") {
+            let cache_root = PathBuf::from(home).join(".cache");
+            let _ = fs::DirBuilder::new().mode(0o700).create(&cache_root);
+            let home_runtime = cache_root.join("kablo");
+            match fs::DirBuilder::new().mode(0o700).create(&home_runtime) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => {}
+            }
+            if verify_private_dir(&home_runtime, uid).is_ok() {
+                return Ok(home_runtime);
+            }
+        }
         let fallback = PathBuf::from(format!("/tmp/kablo-gui-{uid}"));
         match fs::DirBuilder::new().mode(0o700).create(&fallback) {
             Ok(()) => {}
@@ -106,8 +119,23 @@ mod platform {
                 .name("kablo-gui-instance".to_string())
                 .spawn(move || {
                     for incoming in listener.incoming() {
-                        let Ok(stream) = incoming else {
-                            break;
+                        let stream = match incoming {
+                            Ok(stream) => stream,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::Interrupted
+                                        | io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => {
+                                thread::sleep(std::time::Duration::from_millis(50));
+                                continue;
+                            }
                         };
                         let authorized = credentials_for_socket(&stream)
                             .is_ok_and(|creds| creds.uid == self_uid);
@@ -123,6 +151,10 @@ mod platform {
 
         pub(crate) fn poll_focus_request(&self) -> bool {
             self.focus_requested.swap(false, Ordering::AcqRel)
+        }
+
+        pub(crate) fn cleanup(&self) {
+            let _ = fs::remove_file(&self.socket_path);
         }
     }
 
@@ -203,6 +235,8 @@ mod platform {
         pub(crate) fn poll_focus_request(&self) -> bool {
             self.focus_requested.swap(false, Ordering::AcqRel)
         }
+
+        pub(crate) fn cleanup(&self) {}
     }
 }
 

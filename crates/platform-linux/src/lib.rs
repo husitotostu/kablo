@@ -19,7 +19,25 @@ mod linux {
     const PR_CAP_AMBIENT: libc::c_int = 47;
     const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const INITIAL_SUPPLEMENTARY_GROUPS: usize = 64;
     const MAX_SUPPLEMENTARY_GROUPS: usize = 65_536;
+
+    pub fn set_ipv6_v6only(socket: &UdpSocket, v6only: bool) -> bool {
+        let value: libc::c_int = i32::from(v6only);
+        let Ok(len) = libc::socklen_t::try_from(std::mem::size_of_val(&value)) else {
+            return false;
+        };
+        // SAFETY: `value` is a valid c_int with matching socklen_t for a live IPv6 socket fd.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&value as *const libc::c_int).cast(),
+                len,
+            ) == 0
+        }
+    }
 
     pub fn configure_udp_socket_buffers(socket: &UdpSocket) {
         let size = UDP_SOCKET_BUFFER_BYTES;
@@ -41,32 +59,80 @@ mod linux {
     }
 
     pub fn supplementary_groups_for_socket(stream: &UnixStream) -> io::Result<Vec<u32>> {
-        let mut groups = vec![0u32; MAX_SUPPLEMENTARY_GROUPS];
-        let buffer_length = std::mem::size_of_val(groups.as_slice());
-        let mut length = libc::socklen_t::try_from(buffer_length)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        // SAFETY: the kernel writes at most `length` bytes into the initialized group buffer.
-        let result = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERGROUPS,
-                groups.as_mut_ptr().cast(),
-                &mut length,
-            )
-        };
-        if result == -1 {
-            return Err(io::Error::last_os_error());
+        let mut capacity = INITIAL_SUPPLEMENTARY_GROUPS;
+        loop {
+            let mut groups = vec![0u32; capacity];
+            let buffer_length = std::mem::size_of_val(groups.as_slice());
+            let mut length = libc::socklen_t::try_from(buffer_length)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            // SAFETY: the kernel writes at most `length` bytes into the initialized group buffer.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERGROUPS,
+                    groups.as_mut_ptr().cast(),
+                    &mut length,
+                )
+            };
+            if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ERANGE) {
+                    let needed_bytes = usize::try_from(length).unwrap_or(0);
+                    let needed = needed_bytes.div_ceil(std::mem::size_of::<u32>());
+                    if needed > capacity && needed <= MAX_SUPPLEMENTARY_GROUPS {
+                        capacity = needed;
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
+            let length = usize::try_from(length).map_err(io::Error::other)?;
+            if length > buffer_length || length % std::mem::size_of::<u32>() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "peer supplementary group response is malformed",
+                ));
+            }
+            groups.truncate(length / std::mem::size_of::<u32>());
+            return Ok(groups);
         }
-        let length = usize::try_from(length).map_err(io::Error::other)?;
-        if length > buffer_length || length % std::mem::size_of::<u32>() != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "peer supplementary group response is malformed",
-            ));
+    }
+
+    pub fn lookup_group_gid_nss(name: &str) -> io::Result<u32> {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid group name"))?;
+        let mut buf_len = 1024usize;
+        loop {
+            let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
+            let mut buf = vec![0u8; buf_len];
+            let mut result: *mut libc::group = std::ptr::null_mut();
+            // SAFETY: cname is NUL-terminated; grp, buf, and result are valid writable pointers.
+            let rc = unsafe {
+                libc::getgrnam_r(
+                    cname.as_ptr(),
+                    grp.as_mut_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && buf_len < 64 * 1024 {
+                buf_len *= 2;
+                continue;
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            if result.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "required kablo group does not exist",
+                ));
+            }
+            // SAFETY: getgrnam_r returned 0 with non-null result pointing to initialized `grp`.
+            return Ok(unsafe { grp.assume_init().gr_gid });
         }
-        groups.truncate(length / std::mem::size_of::<u32>());
-        Ok(groups)
     }
 
     #[repr(C)]
@@ -169,7 +235,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    configure_udp_socket_buffers, drop_all_capabilities_and_verify, supplementary_groups_for_socket,
+    configure_udp_socket_buffers, drop_all_capabilities_and_verify, lookup_group_gid_nss,
+    set_ipv6_v6only, supplementary_groups_for_socket,
 };
 
 #[cfg(all(test, target_os = "linux"))]

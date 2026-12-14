@@ -1,22 +1,16 @@
 use super::provisional::{derive_session_keys, DerivedSessionKeys};
-use super::{Runtime, Session, OUTBOUND_FLOW_TTL, OWN_EXTERNAL_ADDR_TTL};
+use super::{Runtime, Session, MAX_SESSIONS};
 use crate::logging::DropReason;
 use crate::storage::{peers_revision, TrustState};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use kablo_protocol::{is_valid_vpn_length, PacketType};
-use kablo_transport::{
-    rekey_decision, RekeyDecision, ReplayWindow, KEEPALIVE_SECONDS, PEER_TIMEOUT_SECONDS,
-    PENDING_TIMEOUT, SESSION_REMOVE_SECONDS,
-};
+use kablo_transport::{ReplayWindow, PENDING_TIMEOUT};
 use std::error::Error;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-const REKEY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
-const PING_INTERVAL: Duration = Duration::from_secs(5);
-const PEER_INFO_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_PEER_INFO_RETRIES: u8 = 5;
+const REKEY_PREVIOUS_KEY_GRACE: Duration = Duration::from_secs(10);
 
 impl Runtime {
     pub(crate) fn handle_msg2(
@@ -66,15 +60,15 @@ impl Runtime {
             self.drops.record(DropReason::Malformed);
             return Ok(());
         }
+        let pending = self
+            .pending
+            .remove(&address)
+            .ok_or_else(|| io::Error::other("pending handshake disappeared"))?;
         if self.send_udp(&response, address).is_err() {
             self.drops.record(DropReason::Policy);
             return Ok(());
         }
         tracing::info!(peer_addr = %address, "received handshake msg2, sent msg3");
-        let pending = self
-            .pending
-            .remove(&address)
-            .ok_or_else(|| io::Error::other("pending handshake disappeared"))?;
         self.stage_provisional_session(pending.state, address, pending.source)?;
         Ok(())
     }
@@ -117,7 +111,11 @@ impl Runtime {
             self.drops.record(DropReason::Replay);
             return Ok(());
         }
-        let Some(keys) = derive_session_keys(&pending.state)? else {
+        let Some(psk) = self.room_keys.as_ref().map(|keys| &keys.auth_key_psk) else {
+            self.drops.record(DropReason::Policy);
+            return Ok(());
+        };
+        let Some(keys) = derive_session_keys(&pending.state, psk)? else {
             self.drops.record(DropReason::Authentication);
             return Ok(());
         };
@@ -167,19 +165,40 @@ impl Runtime {
             .map_err(|_| io::Error::other("invalid outbound key"))?;
         let fingerprint = peer.fingerprint.clone();
         let now = Instant::now();
-        let prev = self.sessions.get(&peer_ip);
-        let (peer_hostname, peer_os, peer_info_received, rtt_ms, rx_bytes, tx_bytes) =
-            prev.map_or((None, None, false, None, 0, 0), |p| {
+        let prev = self.sessions.remove(&peer_ip);
+        let (
+            peer_hostname,
+            peer_os,
+            peer_info_received,
+            rtt_ms,
+            rx_bytes,
+            tx_bytes,
+            previous_inbound,
+            is_rekey,
+        ) = match prev {
+            Some(previous) => {
+                if self.session_addresses.get(&previous.peer_addr) == Some(&peer_ip) {
+                    self.session_addresses.remove(&previous.peer_addr);
+                }
+                self.last_rekey = Some(now);
                 (
-                    p.peer_hostname.clone(),
-                    p.peer_os,
-                    p.peer_info_received,
-                    p.rtt_ms,
-                    p.rx_bytes,
-                    p.tx_bytes,
+                    previous.peer_hostname,
+                    previous.peer_os,
+                    previous.peer_info_received,
+                    previous.rtt_ms,
+                    previous.rx_bytes,
+                    previous.tx_bytes,
+                    Some((
+                        previous.inbound_cipher,
+                        previous.replay,
+                        now + REKEY_PREVIOUS_KEY_GRACE,
+                    )),
+                    true,
                 )
-            });
-        if let Some(previous) = self.sessions.insert(
+            }
+            None => (None, None, false, None, 0, 0, None, false),
+        };
+        self.sessions.insert(
             peer_ip,
             Session {
                 peer_addr,
@@ -189,6 +208,8 @@ impl Runtime {
                 outbound_key,
                 inbound_cipher,
                 outbound_cipher,
+                previous_inbound,
+                rekey_confirm_pending: is_rekey,
                 trust_state: Some(peer.state),
                 trust_revision,
                 replay: ReplayWindow::new(),
@@ -212,154 +233,67 @@ impl Runtime {
                 rx_bytes,
                 tx_bytes,
             },
-        ) {
-            if self.session_addresses.get(&previous.peer_addr) == Some(&peer_ip) {
-                self.session_addresses.remove(&previous.peer_addr);
-            }
-            self.last_rekey = Some(now);
-        }
+        );
         self.session_addresses.insert(peer_addr, peer_ip);
         let _ = self.send_peer_info(peer_ip);
         tracing::info!(peer = %fingerprint, peer_ip = %peer_ip, peer_addr = %peer_addr, "authenticated peer handshake completed");
         Ok(true)
     }
 
-    pub fn expire_state(&mut self) -> Result<(), Box<dyn Error>> {
-        let now = Instant::now();
-        self.pending
-            .retain(|_, pending| now.saturating_duration_since(pending.started) < PENDING_TIMEOUT);
-        self.provisional_sessions
-            .retain(|_, entry| now.saturating_duration_since(entry.created) < PENDING_TIMEOUT);
-        if self
-            .own_external_addr_seen
-            .is_some_and(|seen| now.saturating_duration_since(seen) >= OWN_EXTERNAL_ADDR_TTL)
-        {
-            self.own_external_addr = None;
-            self.own_external_addr_seen = None;
+    pub(crate) fn prepare_session_slot(
+        &mut self,
+        peer_ip: Ipv4Addr,
+        peer_addr: SocketAddr,
+        fingerprint: &str,
+        trust_state: TrustState,
+    ) -> bool {
+        let all_ips: Vec<Ipv4Addr> = self.sessions.keys().copied().collect();
+        for ip in all_ips {
+            let _ = self.sync_session_trust(ip);
         }
-        self.reflected_addrs
-            .retain(|_, seen| now.saturating_duration_since(*seen) < OWN_EXTERNAL_ADDR_TTL);
-        let expired = self
-            .sessions
-            .iter()
-            .filter_map(|(peer_ip, session)| {
-                let overdue_secs = session.rekey_started.map_or(0, |started| {
-                    now.saturating_duration_since(started).as_secs()
-                });
-                let rekey_overdue = overdue_secs >= SESSION_REMOVE_SECONDS;
-                let peer_silent = now
-                    .saturating_duration_since(session.last_received)
-                    .as_secs()
-                    >= PEER_TIMEOUT_SECONDS;
-                if self.is_peer_revoked(*peer_ip) {
-                    Some((*peer_ip, session.peer_addr, "peer_revoked"))
-                } else if rekey_overdue {
-                    Some((*peer_ip, session.peer_addr, "rekey_overdue"))
-                } else if peer_silent {
-                    Some((*peer_ip, session.peer_addr, "peer_timeout"))
+        if let Some(existing) = self.sessions.get(&peer_ip) {
+            if existing.fingerprint != fingerprint {
+                if trust_state == TrustState::Trusted
+                    && existing.trust_state != Some(TrustState::Trusted)
+                {
+                    self.remove_session(peer_ip);
                 } else {
-                    None
+                    self.drops.record(DropReason::Policy);
+                    return false;
                 }
-            })
-            .collect::<Vec<_>>();
-        for (peer_ip, address, reason) in expired {
-            tracing::info!(peer_ip = %peer_ip, peer_addr = %address, reason, "removed expired session");
-            self.remove_session(peer_ip);
-        }
-        self.outbound_flows
-            .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < OUTBOUND_FLOW_TTL);
-
-        if self.room_keys.is_none() {
-            return Ok(());
-        }
-        let peer_info_targets = self
-            .sessions
-            .iter_mut()
-            .filter_map(|(peer_ip, session)| {
-                let due = !session.peer_info_received
-                    && session.peer_info_retries < MAX_PEER_INFO_RETRIES
-                    && session.peer_info_last_sent.is_none_or(|last| {
-                        now.saturating_duration_since(last) >= PEER_INFO_RETRY_INTERVAL
-                    });
-                if due {
-                    session.peer_info_retries = session.peer_info_retries.saturating_add(1);
-                    session.peer_info_last_sent = Some(now);
-                    Some(*peer_ip)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        for peer_ip in peer_info_targets {
-            self.send_peer_info(peer_ip)?;
-        }
-
-        let keepalive_targets = self
-            .sessions
-            .iter()
-            .filter_map(|(peer_ip, session)| {
-                (now.saturating_duration_since(session.last_sent).as_secs() >= KEEPALIVE_SECONDS)
-                    .then_some(*peer_ip)
-            })
-            .collect::<Vec<_>>();
-        for peer_ip in keepalive_targets {
-            self.send_keepalive(peer_ip)?;
-        }
-
-        let ping_targets = self
-            .sessions
-            .iter()
-            .filter_map(|(peer_ip, session)| {
-                let legacy_peer = session.rtt_ms.is_none() && session.missed_pings >= 2;
-                let due = !legacy_peer
-                    && session
-                        .last_ping_sent
-                        .is_none_or(|last| now.saturating_duration_since(last) >= PING_INTERVAL);
-                due.then_some(*peer_ip)
-            })
-            .collect::<Vec<_>>();
-        for peer_ip in ping_targets {
-            self.send_ping(peer_ip)?;
-        }
-
-        let rekey = self
-            .sessions
-            .iter_mut()
-            .filter_map(|(peer_ip, session)| {
-                let overdue_secs = session.rekey_started.map_or(0, |started| {
-                    now.saturating_duration_since(started).as_secs()
-                });
-                match rekey_decision(
-                    now.saturating_duration_since(session.created).as_secs(),
-                    session.packets,
-                    overdue_secs,
-                ) {
-                    RekeyDecision::RekeyRequired => {
-                        let due_for_attempt = session.rekey_last_attempt.is_none_or(|last| {
-                            now.saturating_duration_since(last) >= REKEY_RETRY_INTERVAL
-                        });
-                        if !due_for_attempt {
-                            return None;
-                        }
-                        if session.rekey_started.is_none() {
-                            session.rekey_started = Some(now);
-                        }
-                        session.rekey_last_attempt = Some(now);
-                        Some((*peer_ip, session.peer_addr))
-                    }
-                    RekeyDecision::Active | RekeyDecision::SessionExpired => None,
-                }
-            })
-            .collect::<Vec<_>>();
-        for (peer_ip, address) in rekey {
-            if !self.is_peer_revoked(peer_ip)
-                && !self.pending.contains_key(&address)
-                && self.start_initiator(address).is_err()
-            {
-                tracing::warn!(peer_ip = %peer_ip, peer_addr = %address, "rekey initiation failed");
-                self.drops.record(DropReason::Policy);
             }
         }
-        Ok(())
+        if let Some(old_ip) = self
+            .session_addresses
+            .get(&peer_addr)
+            .copied()
+            .filter(|&ip| ip != peer_ip)
+        {
+            let old_trusted = self
+                .sessions
+                .get(&old_ip)
+                .is_some_and(|s| s.trust_state == Some(TrustState::Trusted));
+            if old_trusted && trust_state != TrustState::Trusted {
+                self.drops.record(DropReason::Policy);
+                return false;
+            }
+            self.remove_session(old_ip);
+        }
+        if !self.sessions.contains_key(&peer_ip) && self.sessions.len() >= MAX_SESSIONS {
+            let victim = (trust_state == TrustState::Trusted).then(|| {
+                self.sessions
+                    .iter()
+                    .find(|(_, s)| s.trust_state != Some(TrustState::Trusted))
+                    .map(|(ip, _)| *ip)
+            });
+            match victim.flatten() {
+                Some(victim_ip) => self.remove_session(victim_ip),
+                None => {
+                    self.drops.record(DropReason::Policy);
+                    return false;
+                }
+            }
+        }
+        true
     }
 }

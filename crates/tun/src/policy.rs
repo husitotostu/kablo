@@ -79,7 +79,16 @@ impl BroadcastLimiter {
                 },
             )
         });
-        packet_bucket.allow(now) && byte_bucket.allow_bytes(packet_bytes as f64, now)
+        packet_bucket.refill(now);
+        byte_bucket.refill(now);
+        let bytes = packet_bytes as f64;
+        if packet_bucket.tokens >= 1.0 && byte_bucket.tokens >= bytes {
+            packet_bucket.tokens -= 1.0;
+            byte_bucket.tokens -= bytes;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -90,20 +99,10 @@ impl Default for BroadcastLimiter {
 }
 
 impl TokenBucket {
-    fn allow(&mut self, now: Instant) -> bool {
-        self.allow_bytes(1.0, now)
-    }
-
-    fn allow_bytes(&mut self, bytes: f64, now: Instant) -> bool {
+    fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.refill_per_second).min(self.capacity);
         self.last = now;
-        if self.tokens >= bytes {
-            self.tokens -= bytes;
-            true
-        } else {
-            false
-        }
     }
 }
 

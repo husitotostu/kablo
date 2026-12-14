@@ -4,8 +4,8 @@ use kablo_daemon::control::{ControlRequest, ControlResponse, DaemonStatus};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub(crate) enum PollUpdate {
 
 pub(crate) struct StatusPoller {
     wake_tx: Sender<()>,
-    updates_rx: Receiver<PollUpdate>,
+    latest: Arc<Mutex<Option<PollUpdate>>>,
     visible: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
 }
@@ -28,7 +28,8 @@ pub(crate) struct StatusPoller {
 impl StatusPoller {
     pub(crate) fn spawn(socket_path: PathBuf, ctx: egui::Context) -> io::Result<Self> {
         let (wake_tx, wake_rx) = mpsc::channel();
-        let (updates_tx, updates_rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let worker_latest = Arc::clone(&latest);
         let visible = Arc::new(AtomicBool::new(true));
         let enabled = Arc::new(AtomicBool::new(false));
         let worker_visible = Arc::clone(&visible);
@@ -60,8 +61,9 @@ impl StatusPoller {
                     }
                     Err(error) => PollUpdate::Error(error.to_string()),
                 };
-                if updates_tx.send(update).is_err() {
-                    break;
+                match worker_latest.lock() {
+                    Ok(mut slot) => *slot = Some(update),
+                    Err(_) => break,
                 }
                 if worker_visible.load(Ordering::Acquire) {
                     ctx.request_repaint();
@@ -70,7 +72,7 @@ impl StatusPoller {
 
         Ok(Self {
             wake_tx,
-            updates_rx,
+            latest,
             visible,
             enabled,
         })
@@ -95,13 +97,7 @@ impl StatusPoller {
     }
 
     pub(crate) fn drain_latest(&self) -> Option<PollUpdate> {
-        let mut latest = None;
-        loop {
-            match self.updates_rx.try_recv() {
-                Ok(update) => latest = Some(update),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return latest,
-            }
-        }
+        self.latest.lock().ok().and_then(|mut slot| slot.take())
     }
 }
 

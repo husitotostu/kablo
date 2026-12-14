@@ -3,11 +3,8 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 const TCP_FIN_GRACE: Duration = Duration::from_secs(10);
-
-fn fin_closing_timestamp(now: Instant) -> Instant {
-    let shift = OUTBOUND_FLOW_TTL.saturating_sub(TCP_FIN_GRACE);
-    now.checked_sub(shift).unwrap_or(now)
-}
+const BROADCAST_REPLY_TTL: Duration = Duration::from_secs(5);
+const MAX_BROADCAST_FLOWS: usize = 64;
 
 fn is_sensitive_port(port: u16) -> bool {
     matches!(port, 22 | 445 | 3389)
@@ -62,6 +59,14 @@ impl Runtime {
             }
             return matches!(packet.get(header_length).copied(), Some(0 | 3 | 8));
         }
+        let min_l4 = match protocol {
+            6 => 20,
+            17 => 8,
+            _ => return false,
+        };
+        if packet.len() < header_length.saturating_add(min_l4) {
+            return false;
+        }
         let Some(port_bytes) = packet.get(header_length + 2..header_length + 4) else {
             return false;
         };
@@ -112,23 +117,61 @@ impl Runtime {
             }
             if fin && !syn {
                 if let Some(existing) = self.outbound_flows.get_mut(&flow) {
-                    *existing = (*existing).min(fin_closing_timestamp(now));
+                    *existing = (*existing).min(now + TCP_FIN_GRACE);
                 }
                 return;
             }
         }
+        let expires = now + OUTBOUND_FLOW_TTL;
         if let Some(existing) = self.outbound_flows.get_mut(&flow) {
-            *existing = now;
+            *existing = expires;
             return;
         }
         if self.outbound_flows.len() >= MAX_OUTBOUND_FLOWS {
-            self.outbound_flows
-                .retain(|_, seen| now.saturating_duration_since(*seen) < OUTBOUND_FLOW_TTL);
+            self.outbound_flows.retain(|_, exp| now < *exp);
             if self.outbound_flows.len() >= MAX_OUTBOUND_FLOWS {
                 return;
             }
         }
-        self.outbound_flows.insert(flow, now);
+        self.outbound_flows.insert(flow, expires);
+    }
+
+    pub(crate) fn record_broadcast_reply_flow(
+        &mut self,
+        peer_ip: Ipv4Addr,
+        packet: &[u8],
+        destination: Ipv4Addr,
+        header_length: usize,
+        now: Instant,
+    ) {
+        let Some(header) = inspect_transport_header_parsed(packet, destination, 17, header_length)
+        else {
+            return;
+        };
+        if header.src_port == 0
+            || header.dst_port == 0
+            || (is_sensitive_port(header.src_port) && !self.allow_sensitive_ports)
+        {
+            return;
+        }
+        let flow = OutboundFlow {
+            peer_ip,
+            protocol: 17,
+            local_port: header.src_port,
+            remote_port: header.dst_port,
+        };
+        let expires = now + BROADCAST_REPLY_TTL;
+        if let Some(existing) = self.aux.broadcast_flows.get_mut(&flow) {
+            *existing = expires;
+            return;
+        }
+        if self.aux.broadcast_flows.len() >= MAX_BROADCAST_FLOWS {
+            self.aux.broadcast_flows.retain(|_, exp| now < *exp);
+            if self.aux.broadcast_flows.len() >= MAX_BROADCAST_FLOWS {
+                return;
+            }
+        }
+        self.aux.broadcast_flows.insert(flow, expires);
     }
 
     pub(crate) fn accept_return_flow_parsed(
@@ -167,20 +210,30 @@ impl Runtime {
             local_port: header.dst_port,
             remote_port: header.src_port,
         };
-        let Some(seen) = self.outbound_flows.get(&flow).copied() else {
-            return false;
-        };
-        if now.saturating_duration_since(seen) >= OUTBOUND_FLOW_TTL {
-            self.outbound_flows.remove(&flow);
-            return false;
+        if let Some(&expires) = self.outbound_flows.get(&flow) {
+            if now >= expires {
+                self.outbound_flows.remove(&flow);
+                return false;
+            }
+            if reset_flow {
+                self.outbound_flows.remove(&flow);
+            } else if fin_flow {
+                if let Some(existing) = self.outbound_flows.get_mut(&flow) {
+                    *existing = (*existing).min(now + TCP_FIN_GRACE);
+                }
+            } else if let Some(existing) = self.outbound_flows.get_mut(&flow) {
+                *existing = now + OUTBOUND_FLOW_TTL;
+            }
+            return true;
         }
-        if reset_flow {
-            self.outbound_flows.remove(&flow);
-        } else if fin_flow {
-            if let Some(existing) = self.outbound_flows.get_mut(&flow) {
-                *existing = (*existing).min(fin_closing_timestamp(now));
+        if protocol == 17 {
+            if let Some(&expires) = self.aux.broadcast_flows.get(&flow) {
+                if now < expires {
+                    return true;
+                }
+                self.aux.broadcast_flows.remove(&flow);
             }
         }
-        true
+        false
     }
 }

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const RUNTIME_EVENT_CAPACITY: usize = 512;
 pub const PACKET_POOL_CAPACITY: usize = 128;
+pub const MAX_QUEUED_TUN: usize = 256;
 const MAX_QUEUED_UDP: usize = 256;
 const WSAEMSGSIZE: i32 = 10040;
 const WSAENETRESET: i32 = 10052;
@@ -63,9 +64,13 @@ impl Drop for UdpReaderStopGuard {
     }
 }
 
-fn try_reserve_udp_slot(in_flight: &AtomicUsize) -> bool {
+pub fn try_reserve_tun_slot(in_flight: &AtomicUsize) -> bool {
+    try_reserve_slot(in_flight, MAX_QUEUED_TUN)
+}
+
+fn try_reserve_slot(in_flight: &AtomicUsize, limit: usize) -> bool {
     let mut current = in_flight.load(Ordering::Acquire);
-    while current < MAX_QUEUED_UDP {
+    while current < limit {
         match in_flight.compare_exchange_weak(
             current,
             current + 1,
@@ -121,7 +126,7 @@ fn spawn_udp_reader(
                             drops.record(DropReason::Malformed);
                             continue;
                         }
-                        if !try_reserve_udp_slot(&udp_in_flight) {
+                        if !try_reserve_slot(&udp_in_flight, MAX_QUEUED_UDP) {
                             drops.record(DropReason::Policy);
                             continue;
                         }
@@ -303,6 +308,9 @@ impl Runtime {
     ) -> Result<bool, Box<dyn Error>> {
         match event {
             RuntimeEvent::Tun(packet) => {
+                if let Some(in_flight) = self.aux.tun_in_flight.as_ref() {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
                 self.handle_tun_packet(packet.as_slice())?;
                 Ok(false)
             }
@@ -368,11 +376,11 @@ mod tests {
     fn udp_slot_reservation_enforces_hard_cap() {
         let in_flight = AtomicUsize::new(0);
         for _ in 0..MAX_QUEUED_UDP {
-            assert!(try_reserve_udp_slot(&in_flight));
+            assert!(try_reserve_slot(&in_flight, MAX_QUEUED_UDP));
         }
-        assert!(!try_reserve_udp_slot(&in_flight));
+        assert!(!try_reserve_slot(&in_flight, MAX_QUEUED_UDP));
         in_flight.fetch_sub(1, Ordering::AcqRel);
-        assert!(try_reserve_udp_slot(&in_flight));
+        assert!(try_reserve_slot(&in_flight, MAX_QUEUED_UDP));
     }
 
     #[test]

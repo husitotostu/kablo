@@ -1,15 +1,21 @@
-use crate::runtime::{PacketBuf, RuntimeEvent, PACKET_POOL_CAPACITY};
+use crate::runtime::{try_reserve_tun_slot, PacketBuf, RuntimeEvent, PACKET_POOL_CAPACITY};
 use kablo_tun::FIXED_MTU;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub const VIRTUAL_NETWORK: &str = "10.99.0.0/16";
 
 pub fn lookup_group_gid(name: &str) -> io::Result<u32> {
+    if let Ok(gid) = kablo_platform_linux::lookup_group_gid_nss(name) {
+        return Ok(gid);
+    }
     let groups = fs::read_to_string("/etc/group")?;
     for line in groups.lines() {
         let fields = line.split(':').collect::<Vec<_>>();
@@ -134,33 +140,56 @@ fn status_id(status: &str, field: &str) -> io::Result<u32> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing process id in status"))
 }
 
-pub fn read_tun(mut tun: File, sender: mpsc::SyncSender<RuntimeEvent>) {
+pub fn read_tun(
+    mut tun: File,
+    sender: mpsc::SyncSender<RuntimeEvent>,
+    in_flight: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) {
     let (pool_tx, pool_rx) = mpsc::sync_channel::<Vec<u8>>(PACKET_POOL_CAPACITY);
     let mut buffer = vec![0u8; FIXED_MTU];
+    let mut consecutive_eio = 0u32;
     loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         match tun.read(&mut buffer) {
             Ok(0) => {
                 let _ = sender.send(RuntimeEvent::TunClosed);
                 return;
             }
             Ok(length) if length <= FIXED_MTU => {
+                consecutive_eio = 0;
+                if !try_reserve_tun_slot(&in_flight) {
+                    continue;
+                }
                 let next_buf = pool_rx.try_recv().unwrap_or_else(|_| vec![0u8; FIXED_MTU]);
                 let packet = PacketBuf::pooled(
                     std::mem::replace(&mut buffer, next_buf),
                     length,
                     pool_tx.clone(),
                 );
-                if sender.send(RuntimeEvent::Tun(packet)).is_err() {
-                    return;
+                match sender.try_send(RuntimeEvent::Tun(packet)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        return;
+                    }
                 }
             }
-            Ok(_) => {
-                let _ = sender.send(RuntimeEvent::TunClosed);
-                return;
-            }
+            Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.raw_os_error() == Some(libc::EIO) && consecutive_eio < 50 => {
+                consecutive_eio = consecutive_eio.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(_) => {
-                let _ = sender.send(RuntimeEvent::TunClosed);
+                if !stop.load(Ordering::Acquire) {
+                    let _ = sender.send(RuntimeEvent::TunClosed);
+                }
                 return;
             }
         }

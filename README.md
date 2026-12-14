@@ -55,9 +55,10 @@ Common commands (`./build` defaults to fast thin-LTO builds; use `./build releas
 ./build uninstall  # Removes binaries, systemd service, desktop entry, and Polkit rule
 ```
 
-Compiled releases are placed in `release/`:
+Compiled releases are placed in `release/` and `dist/`:
 - `release/linux/` — `setup.sh`, `uninstall.sh`, `verify.sh`, `kablo`, `kablo-daemon`, `kablo-gui`, `kablo.service`, `kablo.desktop`, `kablo.png`
-- `release/windows/` — `setup.bat`, `uninstall.bat`, `install.ps1`, `uninstall.ps1`, `kablo.ico`, `kablo.exe`, `kablo-daemon.exe`, `kablo-gui.exe`, `kablo-service.exe`
+- `release/windows/` — `install.bat`, `uninstall.bat`, `install.ps1`, `uninstall.ps1`, `kablo.ico`, `kablo.exe`, `kablo-daemon.exe`, `kablo-gui.exe`, `kablo-service.exe`
+- `dist/kablo-windows-x86_64-setup.exe` — single-file 1-click Windows installer (self-verifying SHA-256 SFX with Start Menu + Installed Apps integration)
 
 The installer creates the `kablo` service account/group, installs `kablo.service`
 on demand (not enabled at boot), adds the invoking desktop user to the `kablo`
@@ -67,11 +68,12 @@ run `kablo-gui`.
 
 ## Quick Start (Windows)
 
-On Windows with Rust/Cargo installed:
+**Prebuilt release (easiest):**
+- Download `kablo-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/husitotostu/kablo/releases/latest) and double-click it (UAC prompt, installs to `%ProgramFiles%\Kablo`, verifies Wintun SHA-256, registers `KabloService`, adds Start Menu & Settings → Installed Apps entries, and offers to launch Kablo).
 
+**Build from source (requires Rust/Cargo):**
 1. Run `build.bat` (fast `release-fast` build; use `build.bat release` for fat-LTO, `build.bat test`, or `build.bat check`) from the repository root.
-2. Open `release\windows\`, which contains the executables and installer/uninstaller scripts.
-3. Double-click `setup.bat` (prompts for UAC, installs to `%ProgramFiles%\Kablo`, verifies Wintun SHA-256, registers `KabloService` as Manual, and adds a Start Menu shortcut).
+2. Double-click `dist\kablo-windows-x86_64-setup.exe` (or open `release\windows\` and double-click `install.bat`).
 
 ## Documentation
 

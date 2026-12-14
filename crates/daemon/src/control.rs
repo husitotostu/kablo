@@ -1,16 +1,20 @@
-use crate::control_io::prederive_join_keys;
+use crate::control_io::execute_request;
 #[cfg(target_os = "linux")]
 use crate::control_io::{read_request_unix_deadline, IPC_FRAME_DEADLINE};
 use crate::logging::DropSummary;
 use kablo_crypto::RoomKeys;
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(windows)]
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::SyncSender;
+use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
-#[cfg(target_os = "linux")]
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -107,11 +111,50 @@ impl ControlMessage {
 
 #[cfg(target_os = "linux")]
 pub fn serve_stream(
+    stream: UnixStream,
+    daemon_uid: u32,
+    daemon_gid: u32,
+    allowed_group_gid: u32,
+    commands: &SyncSender<ControlMessage>,
+) -> io::Result<bool> {
+    serve_stream_inner(
+        stream,
+        daemon_uid,
+        daemon_gid,
+        allowed_group_gid,
+        commands,
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_stream_tracked(
+    stream: UnixStream,
+    daemon_uid: u32,
+    daemon_gid: u32,
+    allowed_group_gid: u32,
+    commands: &SyncSender<ControlMessage>,
+    gui_clients: &AtomicUsize,
+    last_gui_activity: &Mutex<Instant>,
+) -> io::Result<bool> {
+    serve_stream_inner(
+        stream,
+        daemon_uid,
+        daemon_gid,
+        allowed_group_gid,
+        commands,
+        Some((gui_clients, last_gui_activity)),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn serve_stream_inner(
     mut stream: UnixStream,
     daemon_uid: u32,
     daemon_gid: u32,
     allowed_group_gid: u32,
     commands: &SyncSender<ControlMessage>,
+    tracker: Option<(&AtomicUsize, &Mutex<Instant>)>,
 ) -> io::Result<bool> {
     let deadline = Instant::now() + IPC_FRAME_DEADLINE;
     stream.set_read_timeout(Some(IPC_FRAME_DEADLINE))?;
@@ -136,7 +179,9 @@ pub fn serve_stream(
             return Ok(false);
         }
     };
-    dispatch_request(&mut stream, request, commands)
+    let (response, should_shutdown) = execute_request(request, commands, tracker)?;
+    write_response(&mut stream, &response)?;
+    Ok(should_shutdown)
 }
 
 #[cfg(windows)]
@@ -154,51 +199,34 @@ pub fn serve_pipe_stream<S: Read + Write>(
             return Ok(false);
         }
     };
-    dispatch_request(&mut stream, request, commands)
+    let (response, should_shutdown) = execute_request(request, commands, None)?;
+    write_response(&mut stream, &response)?;
+    Ok(should_shutdown)
 }
 
-fn dispatch_request<S: Read + Write>(
-    stream: &mut S,
-    request: ControlRequest,
+#[cfg(windows)]
+pub fn serve_pipe_stream_tracked(
+    mut stream: kablo_platform_windows::TimeoutPipeStream,
     commands: &SyncSender<ControlMessage>,
+    gui_clients: &AtomicUsize,
+    last_gui_activity: &Mutex<Instant>,
 ) -> io::Result<bool> {
-    let prederived_keys = match prederive_join_keys(&request) {
-        Ok(keys) => keys,
-        Err(message) => {
-            write_response(stream, &ControlResponse::Error(message))?;
+    stream.set_timeout(Duration::from_secs(10));
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(_) => {
+            stream.reset_deadline();
+            let _ = write_response(
+                &mut stream,
+                &ControlResponse::Error("invalid request".to_string()),
+            );
             return Ok(false);
         }
     };
-    let shutdown_if_idle = matches!(&request, ControlRequest::ShutdownIfIdle);
-    let (response_sender, response_receiver) = std::sync::mpsc::sync_channel(1);
-    match commands.try_send(ControlMessage {
-        request,
-        prederived_keys,
-        response: response_sender,
-    }) {
-        Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            write_response(stream, &ControlResponse::Error("daemon busy".to_string()))?;
-            return Ok(false);
-        }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "daemon control loop stopped",
-            ));
-        }
-    }
-    let response = match response_receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            ControlResponse::Error("daemon request timed out".to_string())
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            ControlResponse::Error("daemon control loop stopped".to_string())
-        }
-    };
-    let should_shutdown = shutdown_if_idle && response == ControlResponse::Ok;
-    write_response(stream, &response)?;
+    let (response, should_shutdown) =
+        execute_request(request, commands, Some((gui_clients, last_gui_activity)))?;
+    stream.reset_deadline();
+    write_response(&mut stream, &response)?;
     Ok(should_shutdown)
 }
 
