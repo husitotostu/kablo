@@ -79,3 +79,66 @@ jobs:
       - name: Build release-fast bundle
         shell: cmd
         run: build.bat
+
+      - name: End-to-end Windows VM installer, service, IPC, and uninstall test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+          Write-Host '=== 1. Fresh install via PowerShell 5.1 ==='
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\install.ps1 -DesktopUserSid $sid
+          if ($LASTEXITCODE -ne 0) { throw "Fresh install failed with exit $LASTEXITCODE" }
+
+          Write-Host '=== 2. Reinstall / upgrade test ==='
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\install.ps1 -DesktopUserSid $sid
+          if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit $LASTEXITCODE" }
+
+          Write-Host '=== 3. Verify installed files, service config, shortcut, and firewall ==='
+          $installDir = Join-Path $env:ProgramFiles 'Kablo'
+          foreach ($f in @('kablo.exe', 'kablo-daemon.exe', 'kablo-gui.exe', 'kablo-service.exe', 'kablo.ico', 'uninstall.ps1', 'wintun.dll')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $installDir $f) -PathType Leaf)) {
+                  throw "Missing installed file: $f"
+              }
+          }
+          $ownerSid = (Get-Content -LiteralPath (Join-Path $env:ProgramData 'Kablo\owner.sid') -Raw).Trim()
+          if ($ownerSid -ne $sid) { throw "owner.sid mismatch: expected $sid, got $ownerSid" }
+          $qc = (& sc.exe qc KabloService | Out-String)
+          Write-Host $qc
+          if ($qc -notmatch '"C:\\Program Files\\Kablo\\kablo-service\.exe"') {
+              throw "KabloService BINARY_PATH_NAME is not properly quoted: $qc"
+          }
+
+          Write-Host '=== 4. Start KabloService and verify Named Pipe CLI IPC ==='
+          Start-Service -Name KabloService
+          $deadline = (Get-Date).AddSeconds(20)
+          $statusOk = $false
+          $cli = Join-Path $installDir 'kablo.exe'
+          while ((Get-Date) -lt $deadline) {
+              $out = & $cli status 2>&1
+              if ($LASTEXITCODE -eq 0) {
+                  Write-Host "kablo status: $out"
+                  $statusOk = $true
+                  break
+              }
+              Start-Sleep -Milliseconds 300
+          }
+          if (-not $statusOk) {
+              $logFile = Join-Path $env:ProgramData 'Kablo\logs\daemon.log'
+              if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile | Write-Host }
+              throw 'KabloService did not respond on Named Pipe IPC within 20s'
+          }
+          $fp = & $cli fingerprint
+          if ($LASTEXITCODE -ne 0 -or $fp -notmatch '^FINGERPRINT\tsha256:[0-9a-f]{64}') {
+              throw "Unexpected fingerprint output: $fp"
+          }
+          Write-Host "kablo fingerprint: $fp"
+          & $cli logs --once
+          if ($LASTEXITCODE -ne 0) { throw "kablo logs --once failed with exit $LASTEXITCODE" }
+
+          Write-Host '=== 5. Stop KabloService and uninstall ==='
+          Stop-Service -Name KabloService -Force
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\uninstall.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Uninstall failed with exit $LASTEXITCODE" }
+          if (Test-Path -LiteralPath $installDir) { throw "$installDir still exists after uninstall" }
+          Write-Host 'Windows VM E2E installer & service test PASSED!'
