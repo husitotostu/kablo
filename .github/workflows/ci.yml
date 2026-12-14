@@ -86,11 +86,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
-          Write-Host '=== 1. Fresh install via PowerShell 5.1 ==='
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\install.ps1 -DesktopUserSid $sid
-          if ($LASTEXITCODE -ne 0) { throw "Fresh install failed with exit $LASTEXITCODE" }
+          Write-Host '=== 1. Fresh install via setup.bat (cmd -> PowerShell 5.1) ==='
+          $env:KABLO_NO_PAUSE = '1'
+          & cmd.exe /c release\windows\setup.bat
+          if ($LASTEXITCODE -ne 0) { throw "setup.bat fresh install failed with exit $LASTEXITCODE" }
 
-          Write-Host '=== 2. Reinstall / upgrade test ==='
+          Write-Host '=== 2. Reinstall / upgrade test via powershell.exe -File ==='
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\install.ps1 -DesktopUserSid $sid
           if ($LASTEXITCODE -ne 0) { throw "Reinstall failed with exit $LASTEXITCODE" }
 
@@ -136,9 +137,9 @@ jobs:
           & $cli logs --once
           if ($LASTEXITCODE -ne 0) { throw "kablo logs --once failed with exit $LASTEXITCODE" }
 
-          Write-Host '=== 5. Stop KabloService and uninstall ==='
+          Write-Host '=== 5. Stop KabloService and uninstall via uninstall.bat ==='
           Stop-Service -Name KabloService -Force
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File release\windows\uninstall.ps1
-          if ($LASTEXITCODE -ne 0) { throw "Uninstall failed with exit $LASTEXITCODE" }
+          & cmd.exe /c release\windows\uninstall.bat
+          if ($LASTEXITCODE -ne 0) { throw "uninstall.bat failed with exit $LASTEXITCODE" }
           if (Test-Path -LiteralPath $installDir) { throw "$installDir still exists after uninstall" }
           Write-Host 'Windows VM E2E installer & service test PASSED!'
