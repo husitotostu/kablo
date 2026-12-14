@@ -1,21 +1,31 @@
 [CmdletBinding()]
 param(
-    [string]$PackageDirectory = $PSScriptRoot,
+    [string]$PackageDirectory = '',
     [string]$DesktopUserSid = '',
     [string]$LogPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
-function Invoke-CheckedIcacls {
+function Invoke-CheckedNative {
     param(
+        [string]$FilePath,
         [string[]]$Arguments,
         [string]$FailureMessage
     )
-    $output = & icacls.exe @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
         $detail = ($output | Out-String).Trim()
-        throw "$FailureMessage (icacls exit $LASTEXITCODE): $detail"
+        throw "$FailureMessage ($FilePath exit $exitCode): $detail"
     }
 }
 
@@ -28,6 +38,14 @@ try {
         throw 'Run this installer from an elevated PowerShell session.'
     }
 
+    if ([string]::IsNullOrWhiteSpace($PackageDirectory)) {
+        if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+            $PackageDirectory = $PSScriptRoot
+        }
+        else {
+            $PackageDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+        }
+    }
     $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
     $installDirectory = Join-Path $env:ProgramFiles 'Kablo'
     $dataDirectory = Join-Path $env:ProgramData 'Kablo'
@@ -62,12 +80,14 @@ try {
     }
 
     New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
-    Invoke-CheckedIcacls -Arguments @($installDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramFiles\Kablo ACL'
-    Invoke-CheckedIcacls -Arguments @(
-        $installDirectory, '/inheritance:r', '/grant:r',
-        '*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)', '*S-1-5-32-545:(OI)(CI)(RX)'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($installDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramFiles\Kablo ACL'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @(
+        $installDirectory, '/inheritance:r',
+        '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
+        '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)',
+        '/grant:r', '*S-1-5-32-545:(OI)(CI)(RX)'
     ) -FailureMessage 'Failed to lock the ProgramFiles\Kablo ACL'
-    Invoke-CheckedIcacls -Arguments @($installDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramFiles\Kablo'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($installDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramFiles\Kablo'
 
     Copy-Item -LiteralPath $serviceHostSource -Destination (Join-Path $installDirectory 'kablo-service.exe') -Force
     Copy-Item -LiteralPath $daemonSource -Destination (Join-Path $installDirectory 'kablo-daemon.exe') -Force
@@ -101,22 +121,25 @@ try {
     }
 
     New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
-    Invoke-CheckedIcacls -Arguments @($dataDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo ACL'
-    Invoke-CheckedIcacls -Arguments @(
-        $dataDirectory, '/inheritance:r', '/grant:r',
-        '*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($dataDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo ACL'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @(
+        $dataDirectory, '/inheritance:r',
+        '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
+        '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)'
     ) -FailureMessage 'Failed to set the ProgramData\Kablo ACL'
-    Invoke-CheckedIcacls -Arguments @($dataDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramData\Kablo'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($dataDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramData\Kablo'
 
     Set-Content -LiteralPath (Join-Path $dataDirectory 'owner.sid') -Value $targetSid -NoNewline -Encoding ascii
     $logsDirectory = Join-Path $dataDirectory 'logs'
     New-Item -ItemType Directory -Path $logsDirectory -Force | Out-Null
-    Invoke-CheckedIcacls -Arguments @($logsDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo\logs ACL'
-    Invoke-CheckedIcacls -Arguments @(
-        $logsDirectory, '/inheritance:r', '/grant:r',
-        '*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)', "*${targetSid}:(OI)(CI)(RX)"
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($logsDirectory, '/reset') -FailureMessage 'Failed to reset the ProgramData\Kablo\logs ACL'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @(
+        $logsDirectory, '/inheritance:r',
+        '/grant:r', '*S-1-5-18:(OI)(CI)(F)',
+        '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)',
+        '/grant:r', "*${targetSid}:(OI)(CI)(RX)"
     ) -FailureMessage 'Failed to set the ProgramData\Kablo\logs ACL'
-    Invoke-CheckedIcacls -Arguments @($logsDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramData\Kablo\logs'
+    Invoke-CheckedNative -FilePath 'icacls.exe' -Arguments @($logsDirectory, '/setowner', '*S-1-5-18') -FailureMessage 'Failed to set owner on ProgramData\Kablo\logs'
 
     $serviceHost = Join-Path $installDirectory 'kablo-service.exe'
     $serviceHostCommand = '"' + $serviceHost + '"'
@@ -124,19 +147,18 @@ try {
         New-Service -Name $serviceName -DisplayName 'Kablo Service' `
             -BinaryPathName $serviceHostCommand -StartupType Manual | Out-Null
     }
+    elseif ($PSVersionTable.PSVersion.Major -ge 7) {
+        Set-Service -Name $serviceName -BinaryPathName $serviceHostCommand -StartupType Manual
+    }
     else {
-        $scOut = & sc.exe config $serviceName 'binPath=' "\`"$serviceHost\`"" 'start=' 'demand' 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to update KabloService configuration (sc exit $LASTEXITCODE): $(($scOut | Out-String).Trim())"
-        }
+        Invoke-CheckedNative -FilePath 'sc.exe' -Arguments @(
+            'config', $serviceName, 'binPath=', "\`"$serviceHost\`"", 'start=', 'demand'
+        ) -FailureMessage 'Failed to update KabloService configuration'
     }
     Set-Service -Name $serviceName -StartupType Manual
 
     $serviceSddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;RPWPLC;;;$targetSid)"
-    $sdOut = & sc.exe sdset $serviceName $serviceSddl 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to restrict KabloService permissions (sc exit $LASTEXITCODE): $(($sdOut | Out-String).Trim())"
-    }
+    Invoke-CheckedNative -FilePath 'sc.exe' -Arguments @('sdset', $serviceName, $serviceSddl) -FailureMessage 'Failed to restrict KabloService permissions'
 
     $firewallRuleName = 'KabloDaemonUDP51820'
     $existingRule = Get-NetFirewallRule -Name $firewallRuleName -ErrorAction SilentlyContinue
@@ -157,6 +179,7 @@ try {
     $shortcut.Save()
 
     Write-Output 'Kablo installed. KabloService is set to Manual and is not started automatically.'
+    exit 0
 }
 catch {
     $errText = ($_ | Out-String).Trim()
