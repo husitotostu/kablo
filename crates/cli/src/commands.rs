@@ -290,7 +290,7 @@ fn run_platform_uninstall(purge: bool) -> Result<(), Box<dyn Error>> {
         .args([
             "-NoProfile",
             "-Command",
-            "$ErrorActionPreference = 'Stop'; if ($env:KABLO_UNINSTALL_SCRIPT -match '\"') { throw 'Invalid script path' }; $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('\"' + $env:KABLO_UNINSTALL_SCRIPT + '\"'), '-WaitForPid', $env:KABLO_CALLER_PID); try { Start-Process -FilePath $env:KABLO_PS_EXE -WorkingDirectory $env:SystemRoot -Verb RunAs -ArgumentList $psArgs | Out-Null; exit 0 } catch { Write-Error $_.Exception.Message; exit 1 }",
+            "$ErrorActionPreference = 'Stop'; $q = [char]34; if ($env:KABLO_UNINSTALL_SCRIPT.Contains($q)) { throw 'Invalid script path' }; $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ($q + $env:KABLO_UNINSTALL_SCRIPT + $q), '-WaitForPid', $env:KABLO_CALLER_PID); try { Start-Process -FilePath $env:KABLO_PS_EXE -WorkingDirectory $env:SystemRoot -Verb RunAs -ArgumentList $psArgs | Out-Null; exit 0 } catch { Write-Error $_.Exception.Message; exit 1 }",
         ])
         .status()?;
     if !status.success() {
